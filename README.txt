@@ -31,3 +31,33 @@ CONTROLS
   "Expand" opens the full-screen view from the chosen seat.
 
 Tested in Chrome at 1440x900 and 390x844 (device pixel ratio 2 and 3).
+
+WHAT CHANGED IN THIS BUILD (visual + motion upgrade)
+  - The bowl is a smooth superelliptical (rounded-rectangle) bowl with 60
+    facets per ring instead of 12, so silhouettes read as curves, not corners.
+  - Real shading: four floodlight banks plus sky ambient and a turf bounce,
+    with distance haze. Every surface is lit, nothing is a flat fill.
+  - Dense seat rows on both tiers, crisp step shadows, lit roof soffit and rim,
+    ribbed facade with lit bays, LED board ring, volumetric light cones.
+  - Turf: 20 mowing stripes, light pools, grain, proper markings.
+  - The seat view renders the stands around you instead of a flat backdrop.
+  - Camera moves glide: the section camera interpolates in polar space with
+    frame-rate independent damping, so it arcs around the bowl instead of
+    jumping. The hero orbit runs off the frame clock, not a fixed tick.
+
+WHAT DID NOT CHANGE
+  - Seat picking, the seat map, availability, pricing, the buy panel, the
+    checkout demo, the row strip and the view from the chosen seat all work
+    exactly as before. Same sections, same rows, same seats, same prices.
+
+PERFORMANCE
+  The whole scene is drawn as a fixed painter-ordered stack of layers and
+  every layer batches its facets by colour, so a frame costs a few dozen
+  fills rather than a few thousand. The frame buffer is capped at ~2.4M
+  device pixels (device pixel ratio capped at 1.5), the bloom is a single
+  downsample-and-add with no canvas filter, light halos come from cached
+  sprites, and the seat map only redraws while the camera is actually
+  moving. If a device still cannot hold the frame, the render target
+  shrinks first, then detail steps down.
+  Add ?q=low / ?q=med / ?q=high / ?q=ultra to the URL to pin the preset
+  (?q=high is the default on a normal machine).
