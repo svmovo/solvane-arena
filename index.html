@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Solvane Arena — Choose your view</title>
+<meta name="description" content="Solvane FC v Korvall IK. Pick a section, pick a seat, and see the pitch from where you will sit.">
+<meta name="theme-color" content="#06070a">
+<link rel="stylesheet" href="assets/css/style.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230a0b0f'/%3E%3Cellipse cx='16' cy='16' rx='11' ry='7' fill='none' stroke='%23e9bd7c' stroke-width='1.6'/%3E%3Cellipse cx='16' cy='16' rx='5' ry='3' fill='%2389e0b6'/%3E%3C/svg%3E">
+</head>
+<body>
+<div class="grain" aria-hidden="true"></div>
+
+<header class="bar">
+  <a class="brand" href="#top">
+    <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="12" rx="10" ry="6.4" fill="none" stroke="currentColor" stroke-width="1.4"/><ellipse cx="12" cy="12" rx="4.4" ry="2.6" fill="currentColor" opacity=".85"/></svg>
+    <span class="brand-name">SOLVANE</span><span class="brand-sub">ARENA</span>
+  </a>
+  <nav class="bar-nav">
+    <a href="#seating">Seating</a>
+    <a href="#seating">Tickets</a>
+    <a href="#footer">Matchday</a>
+  </nav>
+  <div class="bar-meta"><span>SAT 19 DEC</span><span class="sep">·</span><span>19:45</span></div>
+</header>
+
+<div class="ticker" aria-hidden="true">
+  <div class="ticker-track">
+    <span>Saturday 19 Dec</span><i></i><span>Solvane FC</span><i></i><span>Elite Division</span><i></i><span>Kick-off 19:45</span><i></i><span>Welcome Korvall IK</span><i></i><span>Matchday 17</span><i></i><span>Gates open 18:00</span><i></i>
+    <span>Saturday 19 Dec</span><i></i><span>Solvane FC</span><i></i><span>Elite Division</span><i></i><span>Kick-off 19:45</span><i></i><span>Welcome Korvall IK</span><i></i><span>Matchday 17</span><i></i><span>Gates open 18:00</span><i></i>
+  </div>
+</div>
+
+<main id="top">
+  <section id="hero" class="hero">
+    <canvas id="heroCanvas"></canvas>
+    <div class="hero-copy">
+      <p class="eyebrow">Elite Division <span class="sep">·</span> Matchday 17</p>
+      <h1>Choose<br>your <em>view</em>.</h1>
+      <p class="lede">Solvane FC v Korvall IK. Pick a section, pick a seat, and see the pitch exactly as it looks from where you will be sitting.</p>
+      <div class="hero-cta">
+        <a class="btn btn-gold" href="#seating">Select your seat</a>
+        <span class="cta-note">24 sections · 41,208 seats</span>
+      </div>
+    </div>
+    <div class="hero-stats">
+      <div class="stat"><b>41,208</b><span>capacity</span></div>
+      <div class="stat"><b>24</b><span>sections</span></div>
+      <div class="stat"><b>19:45</b><span>kick-off</span></div>
+    </div>
+    <a class="scroll-cue" href="#seating"><i></i><span>Scroll</span></a>
+  </section>
+
+  <section id="seating" class="seating">
+    <canvas id="mapCanvas"></canvas>
+
+    <div class="seating-head">
+      <p class="eyebrow">Seat selection</p>
+      <h2>Pick your block</h2>
+    </div>
+
+    <div class="stand-tag">
+      <b id="secTag">SEC 103</b>
+      <span id="secSub">3 seats free</span>
+    </div>
+
+    <div class="rail-wrap">
+      <div class="rail" id="rail"></div>
+    </div>
+
+    <aside class="panel">
+      <div class="preview">
+        <canvas id="viewCanvas"></canvas>
+        <div class="preview-bar">
+          <span id="viewLabel">View from row H</span>
+          <button id="expandView" class="ghost">Expand</button>
+        </div>
+        <div class="preview-meta"><span id="viewMeta"></span></div>
+      </div>
+
+      <div class="panel-main">
+        <div class="row">
+          <div class="sel">
+            <p class="k">Your selection</p>
+            <b id="selMain">No seat picked</b>
+            <span id="selSub">Section 103 · Row H</span>
+          </div>
+          <div class="pricebox">
+            <b id="priceVal">—</b>
+            <span id="priceNote">per seat</span>
+          </div>
+        </div>
+        <button id="buyBtn" class="btn btn-gold buy is-off" disabled><span class="buy-label">Pick a seat</span></button>
+      </div>
+
+      <div class="strip-wrap">
+        <div class="strip-head">
+          <button id="rowPrev" class="step" aria-label="Previous row">‹</button>
+          <div class="strip-title"><b id="rowLabel">ROW H</b><span id="rowRange">8 / 14</span></div>
+          <button id="rowNext" class="step" aria-label="Next row">›</button>
+        </div>
+        <div class="strip" id="seatStrip"></div>
+        <div class="strip-foot"><span>Pitch side</span><span class="hint">Tap a seat</span><span>Back</span></div>
+      </div>
+    </aside>
+
+    <div class="toast" id="toast" role="status"></div>
+  </section>
+</main>
+
+<footer id="footer">
+  <div class="foot-inner">
+    <div class="foot-brand">
+      <span class="brand-name">SOLVANE</span><span class="brand-sub">ARENA</span>
+      <p>Rendered live in your browser. Fictional club, fictional stadium, demo checkout — no real tickets are sold here.</p>
+    </div>
+    <div class="foot-cols">
+      <div><h4>Match</h4><p>Solvane FC v Korvall IK<br>Saturday 19 December · 19:45<br>Elite Division, Matchday 17</p></div>
+      <div><h4>Stadium</h4><p>Kanalvej 4, Solvane<br>Capacity 41,208<br>Gates open 18:00</p></div>
+    </div>
+  </div>
+</footer>
+
+<div class="modal" id="checkout" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="coTitle">
+  <div class="modal-card">
+    <button class="modal-x" id="coClose" aria-label="Close">✕</button>
+    <div id="coForm">
+      <p class="k">Demo checkout</p>
+      <h3 id="coTitle">Hold your seat</h3>
+      <div class="co-rows">
+        <div><span>Match</span><b>Solvane FC v Korvall IK</b></div>
+        <div><span>Saturday 19 December</span><b>19:45</b></div>
+        <div><span id="coSec">SEC 103</span><b id="coSeat">Row H · Seat 12</b></div>
+        <div class="co-total"><span>Total</span><b id="coPrice">€64</b></div>
+      </div>
+      <p class="co-hold">Seat held for <b id="coTimer">10:00</b></p>
+      <button class="btn btn-gold w100" id="coConfirm">Confirm booking</button>
+      <button class="ghost w100" id="coCancel">Choose another seat</button>
+      <p class="co-note">This is a demo. Confirming does not charge anything and no ticket is issued.</p>
+    </div>
+    <div id="coDone" hidden>
+      <p class="k">Reserved</p>
+      <h3>See you at the ground.</h3>
+      <div class="stub">
+        <div class="stub-top"><span>Solvane FC v Korvall IK</span><span>19:45</span></div>
+        <div class="stub-mid"><b id="coRef">SOL-103-H12</b><span id="coTotal">€64</span></div>
+        <div class="stub-bot"><span>Saturday 19 December</span><span id="coSec2">SEC 103</span></div>
+      </div>
+      <p class="co-note">Demo only — nothing was charged and no ticket was issued.</p>
+      <button class="btn btn-ghost w100" id="coFinish">Done</button>
+    </div>
+  </div>
+</div>
+
+<div class="bigview" id="bigView" aria-hidden="true">
+  <canvas id="bigCanvas"></canvas>
+  <div class="bigview-bar">
+    <div><p class="k">The view from your seat</p><span id="bigMeta"></span></div>
+    <button class="ghost" id="bigClose">Close</button>
+  </div>
+</div>
+
+<script src="assets/js/engine.js"></script>
+<script src="assets/js/scene.js"></script>
+<script src="assets/js/app.js"></script>
+</body>
+</html>
