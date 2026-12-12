@@ -19,48 +19,87 @@
 
   var dom = {};
 
+  /* ---------- quality presets ---------- */
+  /* detail is chosen from the screen budget; it drops only if the device
+     genuinely cannot keep up, so a normal machine always runs 'high'. */
+  var QUALITY = {
+    low: { name: 'low', seg: 26, bloom: 0.7 },
+    med: { name: 'med', seg: 40, bloom: 0.85 },
+    high: { name: 'high', seg: 60, bloom: 1 },
+    ultra: { name: 'ultra', seg: 84, bloom: 1.05 }
+  };
+  /* the frame buffer never exceeds this many device pixels: a 4K retina
+     window still renders at a sane cost */
+  var MAX_PIXELS = 2.4e6;
+  var resScale = 1;
+  var QORDER = ['low', 'med', 'high', 'ultra'];
+  var Q = QUALITY.high;
+  var forcedQuality = false;
+  function setQuality(name) {
+    if (!QUALITY[name] || Q === QUALITY[name]) return;
+    Q = QUALITY[name];
+    [hero, mapSf, viewSf, bigSf].forEach(function (sf) {
+      if (!sf) return;
+      sf.rd = -1;
+      sf.dirty = true;
+      sf.resize();
+    });
+    if (mapSf) drawMap();
+    if (hero) drawHero(performance.now());
+    if (viewSf) updatePreview();
+    if (bigSf) drawView(bigSf, state.row, state.seat != null ? state.seat : Math.floor(NSEATS / 2));
+  }
+
   /* ---------- canvas harness ---------- */
   function Surface(canvas, opts) {
     this.cv = canvas;
     this.ctx = canvas.getContext('2d', { alpha: false });
-    this.buf = new E.Buffer();
-    this.w = 1; this.h = 1; this.dpr = 1;
+    this.hi = document.createElement('canvas');
+    this.hctx = this.hi.getContext('2d', { alpha: false });
+    this.buf = new E.Batch();
+    this.w = 1; this.h = 1; this.dpr = 1; this.ss = -1; this.rd = 1;
     this.cam = new E.Camera();
-    this.goal = null;
     this.dirty = true;
-    this.bloomCanvas = null;
+    this.bloom = null; this.bloomWide = null;
     this.opts = opts || {};
     this.seats = [];
   }
   Surface.prototype.resize = function () {
     var r = this.cv.getBoundingClientRect();
-    var dpr = Math.min(global.devicePixelRatio || 1, this.opts.maxDpr || 2);
+    var dpr = Math.min(global.devicePixelRatio || 1, this.opts.maxDpr || 1.5);
     var w = Math.max(1, Math.round(r.width)), h = Math.max(1, Math.round(r.height));
-    if (this.w === w && this.h === h && this.dpr === dpr) return false;
-    this.w = w; this.h = h; this.dpr = dpr;
+    var budget = Math.sqrt(MAX_PIXELS / (w * h));
+    if (dpr > budget) dpr = Math.max(1, budget);
+    var rd = dpr * resScale;
+    if (this.w === w && this.h === h && this.dpr === dpr && this.rd === rd) return false;
+    this.w = w; this.h = h; this.dpr = dpr; this.rd = rd;
     this.cv.width = Math.round(w * dpr);
     this.cv.height = Math.round(h * dpr);
-    this.bloomCanvas = E.makeBloom(this.cv.width, this.cv.height);
+    this.hi.width = Math.max(2, Math.round(w * rd));
+    this.hi.height = Math.max(2, Math.round(h * rd));
+    this.bloom = E.makeBloom(this.hi.width, this.hi.height);
+    this.bloomWide = E.makeBloomWide(this.hi.width, this.hi.height);
     this.dirty = true;
     return true;
   };
 
   /* ---------- cameras ---------- */
+  var pointerS = { x: 0, y: 0 };
+
   function aerialCam(w, h, t, pointer) {
     var aspect = w / h;
     var fov = 40;
-    var k = aspect < 1 ? 1.42 : clamp(1.62 / aspect, 1, 1.30);
-    var dist = 415 * k;
-    var el = 0.90 + (pointer ? pointer.y * 0.015 : 0);
-    var az = Math.sin(t * 0.055) * 0.14 + (pointer ? pointer.x * 0.045 : 0);
+    var k = aspect < 1 ? 1.46 : clamp(1.66 / aspect, 1, 1.32);
+    var dist = 408 * k;
+    var el = 0.94 + Math.sin(t * 0.11) * 0.045 + pointerS.y * 0.014;
+    var az = Math.sin(t * 0.052) * 0.17 + pointerS.x * 0.055;
     var cam = new E.Camera();
     cam.fov = fov;
     cam.pos = [Math.sin(az) * Math.cos(el) * dist, Math.sin(el) * dist, Math.cos(az) * Math.cos(el) * dist];
-    cam.target = [-46, -10, -6];
+    cam.target = [-40, -8, -4];
     return cam;
   }
 
-  // stand camera is parameterised in polar terms so it can arc around the bowl
   function standParams() {
     var T = TIERS[state.tier];
     var g = S.tierRing(T, 0.55, 0);
@@ -69,66 +108,96 @@
       theta: S.secAngle(state.sec, 0.5),
       rx: g.rx, rz: g.rz,
       yMid: (T.y0 + yTop) / 2 + 0.6,
-      yTop: yTop, y0: T.y0
+      yTop: yTop, y0: T.y0,
+      arc: S.sectionArc(state.tier, state.sec)
     };
   }
-  function standCam(p, w, h) {
-    var aspect = w / h;
+
+  /* the framing the stand camera wants, in polar terms so the move can glide */
+  function mapGoal(p, w, h) {
     var narrow = w < 900;
     var fov = narrow ? 58 : 40;
-    var cam = new E.Camera();
-    cam.fov = fov;
     var f = (h * 0.5) / Math.tan(fov * Math.PI / 360);
-    var arc = 2 * Math.PI * p.rx / SEC;
-    // pixel width the section should span, and where its centre should land
     var railW = narrow ? 0 : Math.min(250, w * 0.18);
     var free = w - railW - (narrow ? 24 : 60);
     var targetPx = narrow ? w * 0.94 : Math.min(free, w * 0.80);
-    var dh = arc * f / targetPx;
-    var maxDh = p.rx - 12;
+    var dh = p.arc * f / targetPx;
+    var maxDh = p.rx * 0.74;
     if (dh > maxDh) dh = maxDh;
-    cam.ox = narrow ? 0 : (railW + w) * 0.5 - w * 0.5;
-    cam.oy = narrow ? 0 : -h * 0.045;
-    var th = p.theta;
-    var tx = p.rx * Math.cos(th), tz = p.rz * Math.sin(th);
-    cam.pos = [tx - Math.cos(th) * dh, p.yMid + dh * 0.19, tz - Math.sin(th) * dh];
-    cam.target = [tx, p.yMid, tz];
+    return {
+      theta: p.theta, dh: dh, y: p.yMid, fov: fov,
+      ox: narrow ? 0 : (railW + w) * 0.5 - w * 0.5,
+      oy: narrow ? 0 : -h * 0.045
+    };
+  }
+
+  function mapCamera(v, p) {
+    var cam = new E.Camera();
+    cam.fov = v.fov;
+    cam.ox = v.ox; cam.oy = v.oy;
+    var cx = S.shx(p.rx, v.theta), cz = S.shz(p.rz, v.theta);
+    var l = Math.hypot(cx, cz) || 1;
+    var nx = cx / l, nz = cz / l;
+    cam.pos = [cx - nx * v.dh, v.y + v.dh * 0.19, cz - nz * v.dh];
+    cam.target = [cx, v.y, cz];
     return cam;
   }
 
   function seatEye(row, seat) {
     var w = S.seatWorld(state.tier, state.sec, row, seat);
     var inward = E.norm([-w.c[0] / (w.r[0] * w.r[0]), 0, -w.c[2] / (w.r[1] * w.r[1])]);
-    var eye = [w.c[0] + inward[0] * 0.45, w.y + 1.18, w.c[2] + inward[2] * 0.45];
-    return eye;
+    return [w.c[0] + inward[0] * 0.42, w.y + 1.16, w.c[2] + inward[2] * 0.42];
   }
-  function seatCam(row, seat, w, h) {
+  function seatCam(row, seat) {
     var cam = new E.Camera();
-    var aspect = w / h;
-    cam.fov = aspect < 1 ? 68 : 56;
+    var aspect = (state.aspect = state.aspect || 1.7);
+    cam.fov = aspect < 1 ? 66 : 54;
     cam.pos = seatEye(row, seat);
-    cam.target = [0, 0.2, 0];
+    cam.target = [0, 0.4, 0];
     return cam;
   }
 
   /* ---------- render helpers ---------- */
   function renderSurface(sf, cam, opts) {
     sf.cam = cam;
-    var ctx = sf.ctx;
-    ctx.setTransform(sf.dpr, 0, 0, sf.dpr, 0, 0);
+    var hctx = sf.hctx;
+    hctx.setTransform(sf.rd, 0, 0, sf.rd, 0, 0);
     var c2 = cam.copy();
     c2.update(sf.w, sf.h);
     sf.seats.length = 0;
     if (opts.detail) opts.detail.collect = sf.seats;
-    S.render(ctx, c2, sf.buf, sf.w, sf.h, opts);
-    if (sf.opts.bloom !== false) {
-      E.applyBloom(ctx, sf.cv, sf.bloomCanvas, opts.bloomAmount == null ? 0.32 : opts.bloomAmount, 16);
+    opts.seg = Q.seg;
+    S.render(hctx, c2, sf.buf, sf.w, sf.h, opts);
+
+    var amount = (opts.bloomAmount == null ? 0.32 : opts.bloomAmount) * Q.bloom;
+    if (amount > 0) {
+      var sc = sf.bloom.getContext('2d');
+      sc.setTransform(1, 0, 0, 1, 0, 0);
+      sc.clearRect(0, 0, sf.bloom.width, sf.bloom.height);
+      sc.drawImage(sf.hi, 0, 0, sf.bloom.width, sf.bloom.height);
+      var wc = sf.bloomWide.getContext('2d');
+      wc.setTransform(1, 0, 0, 1, 0, 0);
+      wc.clearRect(0, 0, sf.bloomWide.width, sf.bloomWide.height);
+      wc.drawImage(sf.hi, 0, 0, sf.bloomWide.width, sf.bloomWide.height);
+      E.bloomPass(hctx, sf.bloom, amount, sf.bloomWide);
     }
-    // soft vignette
-    var g = ctx.createRadialGradient(sf.w * 0.5, sf.h * 0.45, Math.min(sf.w, sf.h) * 0.25,
-      sf.w * 0.5, sf.h * 0.5, Math.max(sf.w, sf.h) * 0.78);
+
+    /* downsample the supersampled frame: this is the anti-aliasing */
+    var ctx = sf.ctx;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.globalAlpha = 1;
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(sf.hi, 0, 0, sf.cv.width, sf.cv.height);
+
+    /* vignette in css pixels */
+    ctx.setTransform(sf.dpr, 0, 0, sf.dpr, 0, 0);
+    var g = ctx.createRadialGradient(sf.w * 0.5, sf.h * 0.46, Math.min(sf.w, sf.h) * 0.22,
+      sf.w * 0.5, sf.h * 0.52, Math.max(sf.w, sf.h) * 0.80);
     g.addColorStop(0, 'rgba(0,0,0,0)');
-    g.addColorStop(1, 'rgba(0,0,0,' + (opts.vignette == null ? 0.55 : opts.vignette) + ')');
+    g.addColorStop(0.62, 'rgba(0,0,0,' + ((opts.vignette == null ? 0.5 : opts.vignette) * 0.34).toFixed(3) + ')');
+    g.addColorStop(1, 'rgba(0,0,0,' + (opts.vignette == null ? 0.5 : opts.vignette).toFixed(3) + ')');
     ctx.fillStyle = g;
     ctx.fillRect(0, 0, sf.w, sf.h);
   }
@@ -141,63 +210,91 @@
   var t0 = performance.now();
 
   function drawHero(now) {
+    if (!hero) return;
     var t = (now - t0) / 1000;
     var cam = aerialCam(hero.w, hero.h, reduced ? 0 : t, pointer);
-    renderSurface(hero, cam, { warm: true, haze: 1, vignette: 0.62, bloomAmount: 0.34 });
+    renderSurface(hero, cam, { warm: true, haze: 1, cones: 1, vignette: 0.66, bloomAmount: 0.075 });
   }
 
+  var mapView = { theta: 0, dh: 0, y: 0, ox: 0, oy: 0, fov: 40, init: false };
+
   function drawMap() {
+    if (!mapSf || !mapSf.standParams) return;
     var p = mapSf.standParams;
-    var cam = standCam(p, mapSf.w, mapSf.h);
+    var cam = mapCamera(mapView, p);
     renderSurface(mapSf, cam, {
-      warm: false, haze: 0.55, vignette: 0.6, bloomAmount: 0.26,
-      detail: { tier: state.tier, sec: state.sec, row: state.row, hover: state.hover, sel: state.seat != null ? { row: state.row, seat: state.seat } : null }
+      warm: false, haze: 0.7, cones: 0.35, vignette: 0.64, bloomAmount: 0.07,
+      detail: {
+        tier: state.tier, sec: state.sec, row: state.row, hover: state.hover,
+        sel: state.seat != null ? { row: state.row, seat: state.seat } : null,
+        sections: [(state.sec + SEC - 1) % SEC, state.sec, (state.sec + 1) % SEC]
+      }
     });
   }
 
   function drawView(sf, row, seat) {
     if (!sf) return;
-    var cam = seatCam(row, seat, sf.w, sf.h);
-    renderSurface(sf, cam, { warm: false, haze: 0.7, vignette: 0.45, bloomAmount: 0.3 });
-  }
-
-  /* ---------- camera smoothing ---------- */
-  function smoothCamera(sf, targetCam, dt, speed) {
-    var k = 1 - Math.pow(0.0015, dt * (speed || 1));
-    sf.cam.pos = vlerp(sf.cam.pos, targetCam.pos, k);
-    sf.cam.target = vlerp(sf.cam.target, targetCam.target, k);
-    sf.cam.fov = lerp(sf.cam.fov, targetCam.fov, k);
+    state.aspect = sf.w / sf.h;
+    var cam = seatCam(row, seat);
+    renderSurface(sf, cam, { warm: false, haze: 0.85, cones: 0.8, vignette: 0.52, bloomAmount: 0.08 });
   }
 
   /* ---------- main loop ---------- */
-  var last = 0, acc = 0;
+  var last = 0, heroMs = 16, qCheck = 0;
   function frame(now) {
     var dt = Math.min(0.05, (now - last) / 1000 || 0.016);
     last = now;
-    acc += dt;
 
-    // hero: continuous slow orbit (throttled to ~40fps)
-    if (hero && heroVisible && acc > 0.024) {
-      acc = 0;
+    pointerS.x = E.damp(pointerS.x, pointer.x, 3.6, dt);
+    pointerS.y = E.damp(pointerS.y, pointer.y, 3.6, dt);
+
+    if (hero && heroVisible) {
       hero.resize();
+      var a = performance.now();
       drawHero(now);
+      heroMs = heroMs * 0.9 + (performance.now() - a) * 0.1;
     }
 
-    // map: settle toward the goal camera, redraw while moving or dirty
     if (mapSf && mapVisible) {
       mapSf.resize();
       var p = mapSf.standParams;
-      var goal = standCam(p, mapSf.w, mapSf.h);
-      var moved = false;
-      if (!mapSf.cam || !mapSf.settled) {
-        smoothCamera(mapSf, goal, dt, 1.35);
-        var d = Math.hypot(mapSf.cam.pos[0] - goal.pos[0], mapSf.cam.pos[1] - goal.pos[1], mapSf.cam.pos[2] - goal.pos[2]);
-        moved = d > 0.02;
-        mapSf.settled = !moved;
-        drawMap();
-      } else if (mapSf.dirty) {
+      var goal = mapGoal(p, mapSf.w, mapSf.h);
+      if (!mapView.init) {
+        mapView.theta = goal.theta; mapView.dh = goal.dh; mapView.y = goal.y;
+        mapView.ox = goal.ox; mapView.oy = goal.oy; mapView.fov = goal.fov;
+        mapView.init = true;
+        mapSf.dirty = true;
+      }
+      var lam = 3.2;
+      mapView.theta = E.dampAngle(mapView.theta, goal.theta, lam, dt);
+      mapView.dh = E.damp(mapView.dh, goal.dh, lam, dt);
+      mapView.y = E.damp(mapView.y, goal.y, lam, dt);
+      mapView.fov = E.damp(mapView.fov, goal.fov, lam, dt);
+      mapView.ox = E.damp(mapView.ox, goal.ox, lam, dt);
+      mapView.oy = E.damp(mapView.oy, goal.oy, lam, dt);
+      var dth = Math.abs(((goal.theta - mapView.theta + Math.PI) % TAU + TAU) % TAU - Math.PI);
+      var moving = dth > 0.0005 || Math.abs(goal.dh - mapView.dh) > 0.03 ||
+        Math.abs(goal.y - mapView.y) > 0.03 || Math.abs(goal.fov - mapView.fov) > 0.02;
+      if (moving || mapSf.dirty) {
         drawMap();
         mapSf.dirty = false;
+      }
+    }
+
+    /* only step the detail down when the device really is struggling */
+    /* hold a steady frame: shrink the render target before dropping detail */
+    qCheck += dt;
+    if (qCheck > 1.6 && !forcedQuality) {
+      qCheck = 0;
+      if (heroMs > 21 && resScale > 0.66) {
+        resScale = Math.max(0.66, resScale * 0.84);
+        [hero, mapSf, viewSf, bigSf].forEach(function (sf) { if (sf) { sf.rd = -1; sf.dirty = true; } });
+      } else if (heroMs > 30) {
+        var idx = QORDER.indexOf(Q.name);
+        if (idx > 0) setQuality(QORDER[idx - 1]);
+      } else if (heroMs < 9 && resScale < 1) {
+        resScale = Math.min(1, resScale * 1.12);
+        [hero, mapSf, viewSf, bigSf].forEach(function (sf) { if (sf) { sf.rd = -1; sf.dirty = true; } });
       }
     }
     requestAnimationFrame(frame);
@@ -215,7 +312,6 @@
     state.hover = null;
     if (mapSf) {
       mapSf.standParams = standParams();
-      mapSf.settled = false;
       mapSf.dirty = true;
     }
     syncUI();
@@ -441,6 +537,8 @@
 
   /* ---------- boot ---------- */
   function init() {
+    var qp = (global.location.search.match(/[?&]q=(low|med|high|ultra)/) || [])[1];
+    if (qp) { forcedQuality = true; Q = QUALITY[qp]; }
     dom.rail = $('#rail');
     dom.secTag = $('#secTag');
     dom.secSub = $('#secSub');
@@ -469,7 +567,6 @@
     mapSf = new Surface($('#mapCanvas'), { maxDpr: 2 });
     viewSf = new Surface($('#viewCanvas'), { maxDpr: 2 });
     mapSf.standParams = standParams();
-    mapSf.cam = standCam(mapSf.standParams, 1200, 800);
 
     buildRail();
     syncUI();
@@ -563,7 +660,7 @@
       clearTimeout(rt);
       rt = setTimeout(function () {
         hero.resize(); mapSf.resize(); viewSf.resize();
-        if (mapSf) { mapSf.settled = true; mapSf.dirty = true; }
+        if (mapSf) { mapSf.dirty = true; }
         if (bigSf) { bigSf.resize(); drawView(bigSf, state.row, state.seat != null ? state.seat : 13); }
         updatePreview();
       }, 120);
@@ -575,8 +672,6 @@
       mapSf.resize();
       viewSf.resize();
       drawHero(performance.now());
-      mapSf.cam = standCam(mapSf.standParams, mapSf.w, mapSf.h);
-      mapSf.settled = true;
       drawMap();
       updatePreview();
       document.body.classList.add('ready');
@@ -608,6 +703,7 @@
         return null;
       },
       _map: mapSf,
+      get qualityName() { return Q.name; },
       firstFreeSeat: function () {
         for (var s = 0; s < NSEATS; s++) if (!S.sold(state.tier, state.sec, state.row, s)) return s;
         return null;
