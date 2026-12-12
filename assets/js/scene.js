@@ -32,8 +32,8 @@
 
   /* ---------------- palette ---------------- */
   var C = {
-    pitchA: [42, 116, 62],
-    pitchB: [52, 132, 71],
+    pitchA: [58, 130, 58],
+    pitchB: [72, 148, 64],
     seatFree: [58, 168, 138],
     seatTaken: [30, 36, 44],
     seatSel: [246, 196, 108],
@@ -357,18 +357,18 @@
   defBase('facadeTop', [62, 52, 44]);
   defBase('fin', [34, 33, 38]);
   defBase('glass', [120, 96, 70]);
-  defBase('roofSoffit', [17, 17, 21]);
-  defBase('roofRim', [92, 80, 66]);
-  defBase('roofSlab', [28, 28, 33]);
+  defBase('roofSoffit', [24, 24, 29]);
+  defBase('roofRim', [116, 100, 82]);
+  defBase('roofSlab', [40, 39, 44]);
   defBase('conc', [26, 27, 32]);
   defBase('frontWall', [24, 25, 30]);
-  defBase('surfL', [50, 64, 62]);
-  defBase('surfU', [44, 58, 60]);
+  defBase('surfL', [58, 72, 72]);
+  defBase('surfU', [52, 66, 68]);
   defBase('stepL', [22, 26, 30]);
   defBase('stepU', [20, 24, 28]);
-  defBase('seatL', [58, 156, 128]);
-  defBase('seatU', [52, 142, 120]);
-  defBase('seatWarm', [120, 130, 100]);
+  defBase('seatL', [86, 152, 146]);
+  defBase('seatU', [78, 140, 136]);
+  defBase('seatWarm', [152, 140, 116]);
   defBase('boardDark', [16, 19, 25]);
   defBase('boardMid', [30, 34, 42]);
   defBase('boardLit', [238, 176, 96]);
@@ -435,6 +435,15 @@
     return true;
   }
 
+  /* cheap facing test: from inside the bowl, the far side of the ring is
+     behind the camera, so it never needs projecting */
+  var camInside = false, camX = 0, camZ = 0;
+  function sliceVisible(th, rx, rz) {
+    if (!camInside) return true;
+    var ox = Math.cos(th), oz = Math.sin(th);
+    var px = shx(rx, th), pz = shz(rz, th);
+    return (ox * (camX - px) + oz * (camZ - pz)) < 0.35;
+  }
   function bowlNormal(th, tilt) {
     var ox = Math.cos(th), oz = Math.sin(th);
     var l = Math.hypot(ox, oz) || 1;
@@ -444,6 +453,8 @@
   /* ---------------- the bowl ---------------- */
   function drawBowl(ctx, cam, batch, opts, detail) {
     var N = opts.seg;
+    camX = cam.pos[0]; camZ = cam.pos[2];
+    camInside = Math.hypot(camX, camZ) < 118;
     var TAU_N = TAU / N;
 
     /* ---- facade ---- */
@@ -451,6 +462,7 @@
     var fy0 = FACADE.y0, fy1 = FACADE.y1;
     for (var k = 0; k < N; k++) {
       var th0 = k * TAU_N, th1 = (k + 1) * TAU_N;
+      if (!sliceVisible(th0 + TAU_N * 0.5, FACADE.r[0], FACADE.r[1])) continue;
       var ax = shx(FACADE.r[0], th0), az = shz(FACADE.r[1], th0);
       var bx = shx(FACADE.r[0], th1), bz = shz(FACADE.r[1], th1);
       var mn = bowlNormal((th0 + th1) * 0.5, 0.25);
@@ -488,7 +500,7 @@
       ctx.moveTo(P0[0], P0[1]); ctx.lineTo(P1[0], P1[1]);
       ctx.lineTo(P2[0], P2[1]); ctx.lineTo(P3[0], P3[1]); ctx.closePath();
     }
-    ctx.fillStyle = 'rgba(255,226,178,0.055)';
+    ctx.fillStyle = 'rgba(255,226,178,0.11)';
     ctx.fill();
     ctx.restore();
 
@@ -498,6 +510,7 @@
     var topY = T1.y0 + (T1.rows - 1) * T1.dy;
     for (k = 0; k < N; k++) {
       th0 = k * TAU_N; th1 = (k + 1) * TAU_N;
+      if (!sliceVisible(th0 + TAU_N * 0.5, T1.r1[0], T1.r1[1])) continue;
       var c0x = shx(T1.r1[0], th0), c0z = shz(T1.r1[1], th0);
       var c1x = shx(T1.r1[0], th1), c1z = shz(T1.r1[1], th1);
       var u0x = shx(T2.r0[0], th0), u0z = shz(T2.r0[1], th0);
@@ -531,6 +544,7 @@
     var ri = ROOF.ri, ro = ROOF.ro;
     for (k = 0; k < N; k++) {
       th0 = k * TAU_N; th1 = (k + 1) * TAU_N;
+      if (!sliceVisible(th0 + TAU_N * 0.5, ri[0], ri[1])) continue;
       var ix0 = shx(ri[0], th0), iz0 = shz(ri[1], th0);
       var ix1 = shx(ri[0], th1), iz1 = shz(ri[1], th1);
       var ox0 = shx(ro[0], th0), oz0 = shz(ro[1], th0);
@@ -592,6 +606,7 @@
       var g0 = tierRing(T, u0, 0), g1 = tierRing(T, u1, 0);
       for (var k = 0; k < N; k++) {
         var th0 = k * TAU_N, th1 = (k + 1) * TAU_N;
+        if (!sliceVisible(th0 + TAU_N * 0.5, g0.rx, g0.rz)) continue;
         var mn = bowlNormal((th0 + th1) * 0.5, 0.55);
         qpush(batch, cam,
           shx(g0.rx, th0), g0.y, shz(g0.rz, th0),
@@ -614,6 +629,7 @@
       var nx = 0, ny = 0;
       for (var gi = 0; gi < groups; gi++) {
         var a0 = gi / groups * TAU, a1 = (gi + 1) / groups * TAU;
+        if (!sliceVisible((a0 + a1) * 0.5, g.rx, g.rz)) continue;
         var x0 = shx(g.rx, a0), z0 = shz(g.rz, a0);
         var x1 = shx(g.rx, a1), z1 = shz(g.rz, a1);
         var mth = (a0 + a1) * 0.5;
@@ -742,8 +758,8 @@
     if (!p) return;
     var r = Math.max(w, h) * 0.8;
     var g = ctx.createRadialGradient(p.x, p.y - h * 0.05, 0, p.x, p.y - h * 0.05, r);
-    g.addColorStop(0, 'rgba(255,230,190,' + (0.05 * strength).toFixed(3) + ')');
-    g.addColorStop(0.35, 'rgba(255,210,156,' + (0.02 * strength).toFixed(3) + ')');
+    g.addColorStop(0, 'rgba(255,230,190,' + (0.075 * strength).toFixed(3) + ')');
+    g.addColorStop(0.35, 'rgba(255,210,156,' + (0.03 * strength).toFixed(3) + ')');
     g.addColorStop(1, 'rgba(255,200,140,0)');
     ctx.save();
     ctx.globalCompositeOperation = 'lighter';
@@ -757,7 +773,8 @@
     opts = opts || {};
     ctx.clearRect(0, 0, w, h);
     var hy = paintSky(ctx, cam, w, h, opts.warm);
-    if (opts.city !== false) {
+    /* from inside the bowl the skyline is behind the stands: skip it */
+    if (opts.city !== false && Math.hypot(cam.pos[0], cam.pos[2]) > 118) {
       paintStars(ctx, cam, hy);
       paintCity(ctx, cam);
       paintPlazaRing(ctx, cam, w, h);
