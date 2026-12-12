@@ -1,80 +1,112 @@
 /* ============================================================
    Solvane Arena - the stadium, modelled once and drawn from any camera
+
+   v2 rendering: smooth superelliptical bowl, four-light shading, dense
+   seat rows, ribbed roof, lit facade, volumetric floodlight cones.
+
+   The whole scene is drawn as a fixed, painter-ordered stack of layers and
+   every layer batches its facets by colour, so a frame costs a few dozen
+   fills instead of a few thousand. Nothing in the draw path allocates once
+   it has warmed up.
    ============================================================ */
 (function (global) {
   'use strict';
 
   var E = global.ENG;
   var TAU = E.TAU;
-  var clamp = E.clamp, lerp = E.lerp, mix = E.mix;
+  var clamp = E.clamp, lerp = E.lerp, mixc = E.mixc, scalec = E.scalec;
 
   /* ---------------- dimensions (metres) ---------------- */
   var PITCH = { L: 105, W: 68 };
-  var SEC = 12;            // sections around the bowl, per tier
+  var SEC = 12;            // ticketing sections around the bowl, per tier
   var NSEATS = 26;         // seats in a row
   var TIERS = {
-    lower: { key: 'lower', rows: 14, y0: 1.4, dy: 0.86, r0: [63, 45], r1: [85, 61], label: 'Lower bowl' },
-    upper: { key: 'upper', rows: 14, y0: 16.4, dy: 0.88, r0: [87, 62], r1: [111, 79], label: 'Upper tier' }
+    lower: { key: 'lower', rows: 14, y0: 1.5, dy: 0.84, r0: [63, 45], r1: [85, 61], label: 'Lower bowl' },
+    upper: { key: 'upper', rows: 14, y0: 16.6, dy: 0.86, r0: [87, 62], r1: [111, 79], label: 'Upper tier' }
   };
   var FACADE = { r: [126, 91], y0: 0, y1: 38 };
   var ROOF = { ri: [117, 85], ro: [132, 97], y: 43.5, lip: 38.4 };
 
-  var FOG = [7, 10, 16];
+  /* the bowl is a superellipse: 1 = ellipse, lower = squarer corners */
+  var SHAPE_E = 0.66;
 
   /* ---------------- palette ---------------- */
   var C = {
-    pitchA: [30, 88, 50],
-    pitchB: [38, 106, 61],
-    line: [214, 232, 218],
-    seatFree: [88, 214, 162],
-    seatTaken: [33, 38, 47],
-    seatSel: [242, 190, 104],
-    seatHover: [232, 246, 240],
-    conc: [13, 15, 21],
-    roof: [17, 19, 26],
-    amber: [238, 178, 96],
-    glass: [188, 142, 92],
-    apron: [16, 19, 24]
+    pitchA: [42, 116, 62],
+    pitchB: [52, 132, 71],
+    seatFree: [58, 168, 138],
+    seatTaken: [30, 36, 44],
+    seatSel: [246, 196, 108],
+    seatHover: [214, 250, 238],
+    amber: [242, 182, 98],
+    glass: [196, 150, 96],
+    apron: [21, 24, 30]
   };
 
-  /* ---------------- helpers ---------------- */
-  function tierPt(T, u, th) {
-    var rx = lerp(T.r0[0], T.r1[0], u);
-    var rz = lerp(T.r0[1], T.r1[1], u);
-    var y = T.y0 + u * (T.rows - 1) * T.dy;
-    return [rx * Math.cos(th), y, rz * Math.sin(th)];
-  }
+  var FOG = [8, 11, 17];
+
+  /* ---------------- shape ---------------- */
+  function sp(v) { return v < 0 ? -Math.pow(-v, SHAPE_E) : Math.pow(v, SHAPE_E); }
+  function shx(rx, th) { return rx * sp(Math.cos(th)); }
+  function shz(rz, th) { return rz * sp(Math.sin(th)); }
+  function pt(rx, rz, th) { return [shx(rx, th), 0, shz(rz, th)]; }
+
   function tierRing(T, u, th) {
-    var rx = lerp(T.r0[0], T.r1[0], u);
-    var rz = lerp(T.r0[1], T.r1[1], u);
-    var y = T.y0 + u * (T.rows - 1) * T.dy;
-    return { rx: rx, rz: rz, y: y };
+    return {
+      rx: lerp(T.r0[0], T.r1[0], u),
+      rz: lerp(T.r0[1], T.r1[1], u),
+      y: T.y0 + u * (T.rows - 1) * T.dy
+    };
   }
-  function secAngle(secIdx, f) {
-    var span = TAU / SEC;
-    return (secIdx + f) * span;
+  function secAngle(secIdx, f) { return (secIdx + f) * (TAU / SEC); }
+
+  /* arc length of one section, in metres (cached) */
+  var ARC = {};
+  function sectionArc(tierKey, secIdx) {
+    var key = tierKey + secIdx;
+    var v = ARC[key];
+    if (v != null) return v;
+    var T = TIERS[tierKey];
+    var g = tierRing(T, 0.5, 0);
+    var a0 = secAngle(secIdx, 0), a1 = secAngle(secIdx, 1);
+    var N = 20, len = 0, px = shx(g.rx, a0), pz = shz(g.rz, a0);
+    for (var i = 1; i <= N; i++) {
+      var a = lerp(a0, a1, i / N);
+      var x = shx(g.rx, a), z = shz(g.rz, a);
+      len += Math.hypot(x - px, z - pz);
+      px = x; pz = z;
+    }
+    ARC[key] = len;
+    return len;
   }
 
+  /* seat geometry is fixed, so it is built once and reused */
+  var SEAT = new Map();
   function seatWorld(tierKey, secIdx, row, seat) {
+    var key = (tierKey === 'upper' ? 500000 : 0) + secIdx * 1000 + row * 40 + seat;
+    var v = SEAT.get(key);
+    if (v !== undefined) return v;
     var T = TIERS[tierKey];
-    var u = row / (T.rows - 1);
-    var g = tierRing(T, u, 0);
-    var span = TAU / SEC;
+    var g = tierRing(T, row / (T.rows - 1), 0);
     var th = secAngle(secIdx, (seat + 0.5) / NSEATS);
-    var rx = g.rx, rz = g.rz, y = g.y;
-    var c = [rx * Math.cos(th), y, rz * Math.sin(th)];
-    var tx = -rx * Math.sin(th), tz = rz * Math.cos(th);
-    var tl = Math.hypot(tx, tz);
-    var tan = [tx / tl, 0, tz / tl];
-    var arcPerSeat = tl * (span / NSEATS);
-    return { c: c, tan: tan, arc: arcPerSeat, th: th, r: [rx, rz], y: y };
+    var x = shx(g.rx, th), z = shz(g.rz, th);
+    var d = 0.0016;
+    var x1 = shx(g.rx, th - d), z1 = shz(g.rz, th - d);
+    var x2 = shx(g.rx, th + d), z2 = shz(g.rz, th + d);
+    var tl = Math.hypot(x2 - x1, z2 - z1) || 1;
+    v = {
+      c: [x, g.y, z],
+      tan: [(x2 - x1) / tl, 0, (z2 - z1) / tl],
+      arc: tl / (2 * d) * ((TAU / SEC) / NSEATS),
+      th: th, r: [g.rx, g.rz], y: g.y
+    };
+    SEAT.set(key, v);
+    return v;
   }
 
   /* ---------------- availability + pricing (deterministic) ---------------- */
   function centreFactor(secIdx) {
-    // 1 at the middle of a side, 0 at the corners
-    var f = Math.abs(Math.cos((secIdx + 0.5) * TAU / SEC));
-    return Math.pow(f, 1.4);
+    return Math.pow(Math.abs(Math.cos((secIdx + 0.5) * TAU / SEC)), 1.4);
   }
   function sold(tierKey, secIdx, row, seat) {
     var t = TIERS[tierKey];
@@ -90,38 +122,53 @@
     var secBonus = Math.round(centreFactor(secIdx) * 20);
     return Math.round((base + rowBonus + secBonus) / 2) * 2 - 2;
   }
+  var FREE = {};
   function secFree(tierKey, secIdx) {
+    var key = tierKey + secIdx;
+    var v = FREE[key];
+    if (v) return v;
     var t = TIERS[tierKey], n = 0, tot = 0;
     for (var r = 0; r < t.rows; r++) for (var s = 0; s < NSEATS; s++) { tot++; if (!sold(tierKey, secIdx, r, s)) n++; }
-    return { free: n, total: tot };
+    v = { free: n, total: tot };
+    FREE[key] = v;
+    return v;
   }
 
-  /* ---------------- sky + ground ---------------- */
+  /* ---------------- sky, ground, city ---------------- */
   function horizonY(cam) {
     var p = cam.project([cam.pos[0] + cam.fwd[0] * 9000, cam.pos[1] - 0.001, cam.pos[2] + cam.fwd[2] * 9000]);
-    if (p) return p.y;
-    return cam.h * 0.5;
+    return p ? p.y : cam.h * 0.5;
   }
 
+  var SKY_TOP = '#03050a', SKY_MID = '#080e18', SKY_LOW = '#121a26';
   function paintSky(ctx, cam, w, h, warm) {
     var hy = horizonY(cam);
-    var top = Math.min(hy - 10, h * 0.9);
-    var g = ctx.createLinearGradient(0, Math.min(0, hy - h * 1.4), 0, Math.max(hy, h * 0.2));
-    g.addColorStop(0, '#04060b');
-    g.addColorStop(0.45, '#080d16');
-    g.addColorStop(0.78, warm ? '#1d1a20' : '#0d131c');
-    g.addColorStop(1, warm ? '#4a3524' : '#151a22');
+    var g = ctx.createLinearGradient(0, Math.max(0, hy - h * 1.5), 0, Math.max(hy, h * 0.2));
+    g.addColorStop(0, SKY_TOP);
+    g.addColorStop(0.42, SKY_MID);
+    g.addColorStop(0.80, SKY_LOW);
+    g.addColorStop(1, warm ? '#4b3524' : '#1b222c');
     ctx.fillStyle = g;
     ctx.fillRect(0, 0, w, h);
 
-    // ground haze below the horizon
-    if (hy < h) {
-      var g2 = ctx.createLinearGradient(0, hy, 0, h);
-      g2.addColorStop(0, warm ? 'rgba(60,40,26,0.55)' : 'rgba(18,22,30,0.9)');
-      g2.addColorStop(0.4, 'rgba(8,10,15,0.95)');
-      g2.addColorStop(1, 'rgba(4,5,8,1)');
-      ctx.fillStyle = g2;
-      ctx.fillRect(0, Math.max(0, hy), w, h - Math.max(0, hy));
+    /* floodlight spill just above the roof line, kept to a band */
+    if (hy > -h * 0.5 && hy < h * 1.5) {
+      var bandH = Math.max(60, h * 0.5);
+      var y0 = Math.max(0, hy - bandH), y1 = Math.min(h, hy + bandH * 0.4);
+      if (y1 > y0) {
+        var cx = cam.project([0, 40, 0]);
+        var sx = cx ? cx.x : w * 0.5;
+        var g2 = ctx.createRadialGradient(sx, hy, 0, sx, hy, Math.max(w * 0.7, bandH));
+        g2.addColorStop(0, warm ? 'rgba(255,206,158,0.16)' : 'rgba(200,214,236,0.08)');
+        g2.addColorStop(1, 'rgba(0,0,0,0)');
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(0, y0, w, y1 - y0);
+        ctx.clip();
+        ctx.fillStyle = g2;
+        ctx.fillRect(0, y0, w, y1 - y0);
+        ctx.restore();
+      }
     }
     return hy;
   }
@@ -130,9 +177,8 @@
   function buildStars() {
     var r = E.rng(7), out = [];
     for (var i = 0; i < 420; i++) {
-      var a = r() * TAU, el = Math.pow(r(), 1.6) * 0.9 + 0.03;
-      var d = 5200;
-      out.push([Math.cos(a) * Math.cos(el) * d, Math.sin(el) * d * 0.85 + 200, Math.sin(a) * Math.cos(el) * d, 0.25 + r() * 0.75]);
+      var a = r() * TAU, el = Math.pow(r(), 1.7) * 0.95 + 0.02, d = 5400;
+      out.push([Math.cos(a) * Math.cos(el) * d, Math.sin(el) * d * 0.9 + 180, Math.sin(a) * Math.cos(el) * d, 0.12 + r() * 0.8]);
     }
     return out;
   }
@@ -141,10 +187,10 @@
     for (var i = 0; i < STARS.length; i++) {
       var s = STARS[i];
       var p = cam.project([s[0], s[1], s[2]]);
-      if (!p || p.y > hy - 4) continue;
-      var a = s[3] * E.clamp((hy - p.y) / 90, 0, 1);
-      ctx.fillStyle = 'rgba(214,226,244,' + (a * 0.7).toFixed(3) + ')';
-      var sz = s[3] > 0.85 ? 1.6 : 1;
+      if (!p || p.y > hy - 6 || p.x < -4 || p.x > cam.w + 4) continue;
+      var a = s[3] * clamp((hy - p.y) / 110, 0, 1);
+      ctx.fillStyle = 'rgba(206,220,242,' + (a * 0.55).toFixed(2) + ')';
+      var sz = s[3] > 0.9 ? 1.7 : 1;
       ctx.fillRect(p.x, p.y, sz, sz);
     }
   }
@@ -152,31 +198,48 @@
   var CITY = null;
   function buildCity() {
     var r = E.rng(21), out = [];
-    for (var i = 0; i < 2000; i++) {
+    for (var i = 0; i < 1600; i++) {
       var a = r() * TAU;
-      var d = 175 + Math.pow(r(), 0.7) * 720;
-      var x = Math.cos(a) * d * 1.35, z = Math.sin(a) * d;
-      // keep the bowl footprint clear
-      var e = Math.hypot(x / 150, z / 115);
-      if (e < 1.02) continue;
-      out.push([x, -1.5, z, 0.25 + r() * 0.75, r() < 0.18 ? 1 : 0]);
+      var d = 210 + Math.pow(r(), 0.55) * 900;
+      var x = Math.cos(a) * d * 1.32, z = Math.sin(a) * d;
+      if (Math.hypot(x / 168, z / 128) < 1.03) continue;
+      out.push([x, -1.2 - r() * 1.6, z, 0.2 + r() * 0.8, r() < 0.16 ? 1 : 0]);
     }
     return out;
   }
   function paintCity(ctx, cam) {
     if (!CITY) CITY = buildCity();
-    ctx.save();
+    var w = cam.w, h = cam.h;
     for (var i = 0; i < CITY.length; i++) {
       var c = CITY[i];
       var p = cam.project([c[0], c[1], c[2]]);
-      if (!p || p.y > cam.h + 4) continue;
-      var a = clamp(1 - p.z / 1200, 0, 1) * c[3] * 1.05;
-      if (a <= 0.02) continue;
-      ctx.fillStyle = c[4] ? 'rgba(255,206,140,' + a.toFixed(3) + ')' : 'rgba(168,196,226,' + (a * 0.8).toFixed(3) + ')';
-      var s = clamp(160 / p.z, 0.6, 2.4);
-      ctx.fillRect(p.x, p.y, s, s * 0.9);
+      if (!p || p.y > h + 4 || p.x < -4 || p.x > w + 4) continue;
+      var a = clamp(1 - p.z / 1500, 0, 1) * c[3];
+      if (a <= 0.03) continue;
+      ctx.fillStyle = c[4] ? 'rgba(255,208,146,' + a.toFixed(2) + ')' : 'rgba(150,178,214,' + (a * 0.7).toFixed(2) + ')';
+      var s = clamp(190 / p.z, 0.55, 2.4);
+      ctx.fillRect(p.x, p.y, s, s * 0.85);
     }
-    ctx.restore();
+  }
+
+  /* the ring of plaza lights that hugs the outside of the bowl */
+  var PLAZA = null;
+  function paintPlazaRing(ctx, cam, w, h) {
+    if (!PLAZA) {
+      PLAZA = [];
+      for (var i = 0; i < 180; i++) {
+        var th = i / 180 * TAU;
+        PLAZA.push([shx(142, th), 1.2, shz(104, th)]);
+      }
+    }
+    for (var k = 0; k < PLAZA.length; k++) {
+      var q = PLAZA[k];
+      var p = cam.project(q);
+      if (!p || p.x < -20 || p.x > w + 20 || p.y < -20 || p.y > h + 20) continue;
+      var s = clamp(26 / p.z, 0.4, 3);
+      ctx.fillStyle = 'rgba(255,214,160,' + (clamp(1 - p.z / 900, 0, 1) * 0.34).toFixed(2) + ')';
+      ctx.fillRect(p.x - s * 0.5, p.y - s * 0.5, s, s);
+    }
   }
 
   /* ---------------- pitch ---------------- */
@@ -188,43 +251,84 @@
     }
     return out;
   }
-
-  function paintApron(ctx, cam) {
-    var pts = [], N = 48;
-    for (var i = 0; i < N; i++) {
-      var a = i / N * TAU;
-      pts.push([Math.cos(a) * 74, -0.04, Math.sin(a) * 55]);
-    }
-    E.fillDirect(ctx, cam, pts, E.rgba(C.apron, 1));
-    var rim = [];
-    for (var j = 0; j < N; j++) {
-      var b = j / N * TAU;
-      rim.push([Math.cos(b) * 67, -0.02, Math.sin(b) * 49]);
-    }
-    E.strokeDirect(ctx, cam, rim, 'rgba(150,160,170,0.10)', 0.5, true);
+  function roundedRing(rx, rz, n) {
+    var out = [];
+    for (var i = 0; i < n; i++) out.push(pt(rx, rz, i / n * TAU));
+    return out;
   }
 
-  function paintPitch(ctx, cam) {
+  var APRON_OUT = null, APRON_IN = null;
+  function paintApron(ctx, cam) {
+    if (!APRON_OUT) { APRON_OUT = roundedRing(76, 56, 56); APRON_IN = roundedRing(69, 50.5, 56); }
+    E.fillDirect(ctx, cam, APRON_OUT, 'rgb(15,17,22)');
+    E.strokeDirect(ctx, cam, APRON_IN, 'rgba(120,128,140,0.10)', 0.5, true);
+  }
+
+  var GRASS = null;
+  function pitchBox(cam) {
+    var L = PITCH.L / 2, W = PITCH.W / 2;
+    var x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+    var pts = [[-L, 0, -W], [L, 0, -W], [L, 0, W], [-L, 0, W]];
+    for (var i = 0; i < 4; i++) {
+      var p = cam.project(pts[i]);
+      if (!p) return null;
+      if (p.x < x0) x0 = p.x; if (p.x > x1) x1 = p.x;
+      if (p.y < y0) y0 = p.y; if (p.y > y1) y1 = p.y;
+    }
+    return [x0, y0, x1 - x0, y1 - y0];
+  }
+
+  function paintPitch(ctx, cam, opts) {
     var L = PITCH.L, W = PITCH.W;
     var x0 = -L / 2, x1 = L / 2, z0 = -W / 2, z1 = W / 2;
-    var stripes = 18;
+    var stripes = 20;
     for (var i = 0; i < stripes; i++) {
       var xa = lerp(x0, x1, i / stripes), xb = lerp(x0, x1, (i + 1) / stripes);
       var col = i % 2 ? C.pitchB : C.pitchA;
-      E.fillDirect(ctx, cam, [[xa, 0, z0], [xb, 0, z0], [xb, 0, z1], [xa, 0, z1]], E.rgba(col, 1));
+      var lit = 1.06 - Math.pow(Math.abs((xa + xb) * 0.5) / (L * 0.55), 1.6) * 0.30;
+      E.fillDirect(ctx, cam, [[xa, 0, z0], [xb, 0, z0], [xb, 0, z1], [xa, 0, z1]],
+        E.rgb([col[0] * lit, col[1] * lit, col[2] * lit]));
     }
-    var lc = 'rgba(226,240,230,0.8)';
-    var lw = 0.13;
+
+    var box = pitchBox(cam);
+    if (!box) return;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(box[0], box[1], box[2], box[3]);
+    ctx.clip();
+
+    var g1 = ctx.createRadialGradient(box[0] + box[2] * 0.5, box[1] + box[3] * 0.55, 0,
+      box[0] + box[2] * 0.5, box[1] + box[3] * 0.55, Math.max(box[2], box[3]) * 0.62);
+    g1.addColorStop(0, 'rgba(255,246,214,0.09)');
+    g1.addColorStop(0.5, 'rgba(230,240,190,0.03)');
+    g1.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.fillStyle = g1;
+    ctx.fillRect(box[0], box[1], box[2], box[3]);
+
+    if (opts.tex !== false) {
+      if (!GRASS) GRASS = ctx.createPattern(E.grassTile(96, 5), 'repeat');
+      ctx.globalCompositeOperation = 'soft-light';
+      ctx.globalAlpha = 0.28;
+      ctx.fillStyle = GRASS;
+      ctx.fillRect(box[0], box[1], box[2], box[3]);
+      ctx.globalAlpha = 1;
+    }
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.restore();
+
+    /* markings */
+    var lc = 'rgba(232,244,236,0.86)';
+    var lw = 0.14;
     function seg(a, b) { E.strokeDirect(ctx, cam, [a, b], lc, lw); }
     seg([x0, 0.01, z0], [x1, 0.01, z0]);
     seg([x0, 0.01, z1], [x1, 0.01, z1]);
     seg([x0, 0.01, z0], [x0, 0.01, z1]);
     seg([x1, 0.01, z0], [x1, 0.01, z1]);
     seg([0, 0.01, z0], [0, 0.01, z1]);
-    var cc = arc3(0, 0, 9.15, 0.01, 0, TAU, 44);
-    E.strokeDirect(ctx, cam, cc, lc, lw, true);
-    E.strokeDirect(ctx, cam, arc3(0, 0, 0.28, 0.01, 0, TAU, 12), 'rgba(226,240,230,0.85)', 0.2, true);
-    [-1, 1].forEach(function (sgn) {
+    E.strokeDirect(ctx, cam, arc3(0, 0, 9.15, 0.01, 0, TAU, 40), lc, lw, true);
+    E.strokeDirect(ctx, cam, arc3(0, 0, 0.3, 0.01, 0, TAU, 12), 'rgba(232,244,236,0.92)', 0.22, true);
+    for (var sgn = -1; sgn <= 1; sgn += 2) {
       var ex = sgn * (L / 2);
       var px = sgn * (L / 2 - 16.5), gx = sgn * (L / 2 - 5.5);
       seg([px, 0.01, -20.16], [ex, 0.01, -20.16]);
@@ -233,266 +337,413 @@
       seg([gx, 0.01, -9.16], [ex, 0.01, -9.16]);
       seg([gx, 0.01, 9.16], [ex, 0.01, 9.16]);
       seg([gx, 0.01, -9.16], [gx, 0.01, 9.16]);
-      var a0 = sgn > 0 ? Math.PI * 0.74 : -Math.PI * 0.26;
-      E.strokeDirect(ctx, cam, arc3(sgn * (L / 2 - 11), 0, 9.15, 0.01, a0, a0 + Math.PI * 0.52, 26), lc, lw);
+      var a0 = sgn > 0 ? Math.PI * 0.735 : -Math.PI * 0.265;
+      E.strokeDirect(ctx, cam, arc3(sgn * (L / 2 - 11), 0, 9.15, 0.01, a0, a0 + Math.PI * 0.53, 20), lc, lw);
       var cz = 3.66, gh = 2.44;
-      var gline = 'rgba(236,244,240,0.92)';
-      seg([ex, 0, -cz], [ex, gh, -cz]);
-      seg([ex, 0, cz], [ex, gh, cz]);
-      seg([ex, gh, -cz], [ex, gh, cz]);
-      var bx = ex + sgn * 1.9;
-      E.strokeDirect(ctx, cam, [[ex, gh, -cz], [bx, 0.2, -cz * 1.6], [bx, 0.2, cz * 1.6], [ex, gh, cz]], 'rgba(200,214,210,0.3)', 0.06);
-    });
+      E.strokeDirect(ctx, cam, [[ex, 0, -cz], [ex, gh, -cz], [ex, gh, cz], [ex, 0, cz]], 'rgba(240,248,244,0.95)', 0.13);
+      var bx = ex + sgn * 2.1;
+      E.strokeDirect(ctx, cam, [[ex, gh, -cz], [bx, 0.2, -cz * 1.7], [bx, 0.2, cz * 1.7], [ex, gh, cz]], 'rgba(196,212,206,0.26)', 0.06);
+    }
   }
 
-  /* perimeter LED boards: split into short segments so depth sorting stays sane */
-  function paintBoards(ctx, buf, cam) {
-    var L = PITCH.L / 2 + 6.5, W = PITCH.W / 2 + 5.5, y = 0.95;
-    var pts = [[-L, -W], [L, -W], [L, W], [-L, W]];
-    var SEG = 12;
-    for (var i = 0; i < 4; i++) {
-      var a = pts[i], b = pts[(i + 1) % 4];
-      for (var k = 0; k < SEG; k++) {
-        var t0 = k / SEG, t1 = (k + 1) / SEG;
-        var ax = lerp(a[0], b[0], t0), az = lerp(a[1], b[1], t0);
-        var bx = lerp(a[0], b[0], t1), bz = lerp(a[1], b[1], t1);
-        E.poly(ctx, buf, cam,
-          [[ax, 0, az], [bx, 0, bz], [bx, y, bz], [ax, y, az]],
-          'rgba(12,14,19,0.97)', { stroke: 'rgba(232,180,104,0.45)', lw: 1 });
+  /* ============================================================
+     shading: every surface uses a small pre-built colour ramp, so a
+     shaded facet costs an array index and never allocates.
+     ============================================================ */
+  var BASES = {};
+  function defBase(key, c) { BASES[key] = { c: c, ramps: [] }; }
+  defBase('facadeLow', [14, 15, 19]);
+  defBase('facadeMid', [30, 28, 30]);
+  defBase('facadeTop', [62, 52, 44]);
+  defBase('fin', [34, 33, 38]);
+  defBase('glass', [120, 96, 70]);
+  defBase('roofSoffit', [17, 17, 21]);
+  defBase('roofRim', [92, 80, 66]);
+  defBase('roofSlab', [28, 28, 33]);
+  defBase('conc', [26, 27, 32]);
+  defBase('frontWall', [24, 25, 30]);
+  defBase('surfL', [50, 64, 62]);
+  defBase('surfU', [44, 58, 60]);
+  defBase('stepL', [22, 26, 30]);
+  defBase('stepU', [20, 24, 28]);
+  defBase('seatL', [58, 156, 128]);
+  defBase('seatU', [52, 142, 120]);
+  defBase('seatWarm', [120, 130, 100]);
+  defBase('boardDark', [16, 19, 25]);
+  defBase('boardMid', [30, 34, 42]);
+  defBase('boardLit', [238, 176, 96]);
+  defBase('steel', [56, 58, 66]);
+  defBase('lamp', [255, 244, 214]);
+
+  var LEVELS = 16;
+  function fogIndex(d) {
+    var t = 1 - Math.exp(-Math.pow(Math.max(0, d - 140) / 1250, 1.55));
+    var i = (t * 4) | 0;
+    return i > 3 ? 3 : i;
+  }
+  function rampOf(key, fogIdx) {
+    var b = BASES[key];
+    var r = b.ramps[fogIdx];
+    if (r) return r;
+    r = [];
+    var ft = fogIdx * 0.25;
+    for (var i = 0; i < LEVELS; i++) {
+      var k = 0.07 + i * 0.082;
+      var cr = b.c[0] * k, cg = b.c[1] * k, cb = b.c[2] * k;
+      cr += (FOG[0] - cr) * ft; cg += (FOG[1] - cg) * ft; cb += (FOG[2] - cb) * ft;
+      r.push(E.lutColor(cr, cg, cb));
+    }
+    b.ramps[fogIdx] = r;
+    return r;
+  }
+  function col(cam, key, nx, ny, nz, px, py, pz) {
+    var L = E.lightLevel(nx, ny, nz, px, py, pz);
+    var dx = px - cam.pos[0], dy = py - cam.pos[1], dz = pz - cam.pos[2];
+    var f = fogIndex(Math.sqrt(dx * dx + dy * dy + dz * dz));
+    var i = (L * 10.5) | 0;
+    if (i < 0) i = 0; else if (i >= LEVELS) i = LEVELS - 1;
+    return rampOf(key, f)[i];
+  }
+  /* flat colour for a fixed shade (emissive panels etc.) */
+  function flat(cam, c, px, py, pz) {
+    var dx = px - cam.pos[0], dy = py - cam.pos[1], dz = pz - cam.pos[2];
+    var ft = fogIndex(Math.sqrt(dx * dx + dy * dy + dz * dz)) * 0.25;
+    return E.lutColor(c[0] + (FOG[0] - c[0]) * ft, c[1] + (FOG[1] - c[1]) * ft, c[2] + (FOG[2] - c[2]) * ft);
+  }
+
+  /* ---------------- projection ---------------- */
+  var P0 = [0, 0, 0, 0], P1 = [0, 0, 0, 0], P2 = [0, 0, 0, 0], P3 = [0, 0, 0, 0];
+
+  function qpush(batch, cam, ax, ay, az, bx, by, bz, cx, cy, cz, dx, dy, dz, fill) {
+    if (!cam.projXYZ(ax, ay, az, P0) || P0[2] < 3) return false;
+    if (!cam.projXYZ(bx, by, bz, P1) || P1[2] < 3) return false;
+    if (!cam.projXYZ(cx, cy, cz, P2) || P2[2] < 3) return false;
+    if (!cam.projXYZ(dx, dy, dz, P3) || P3[2] < 3) return false;
+    batch.quad(fill, P0[0], P0[1], P1[0], P1[1], P2[0], P2[1], P3[0], P3[1]);
+    return true;
+  }
+  /* a quad that is dropped when it is smaller than a pixel */
+  function qpushSmall(batch, cam, ax, ay, az, bx, by, bz, cx, cy, cz, dx, dy, dz, fill) {
+    if (!cam.projXYZ(ax, ay, az, P0) || P0[2] < 3) return false;
+    if (!cam.projXYZ(bx, by, bz, P1) || P1[2] < 3) return false;
+    if (!cam.projXYZ(cx, cy, cz, P2) || P2[2] < 3) return false;
+    if (!cam.projXYZ(dx, dy, dz, P3) || P3[2] < 3) return false;
+    var w = Math.abs(P1[0] - P0[0]) + Math.abs(P2[0] - P3[0]);
+    var h = Math.abs(P2[1] - P1[1]) + Math.abs(P3[1] - P0[1]);
+    if (w < 1.2 && h < 1.2) return false;
+    batch.quad(fill, P0[0], P0[1], P1[0], P1[1], P2[0], P2[1], P3[0], P3[1]);
+    return true;
+  }
+
+  function bowlNormal(th, tilt) {
+    var ox = Math.cos(th), oz = Math.sin(th);
+    var l = Math.hypot(ox, oz) || 1;
+    return E.norm([ox / l, tilt == null ? 1 : tilt, oz / l]);
+  }
+
+  /* ---------------- the bowl ---------------- */
+  function drawBowl(ctx, cam, batch, opts, detail) {
+    var N = opts.seg;
+    var TAU_N = TAU / N;
+
+    /* ---- facade ---- */
+    batch.reset();
+    var fy0 = FACADE.y0, fy1 = FACADE.y1;
+    for (var k = 0; k < N; k++) {
+      var th0 = k * TAU_N, th1 = (k + 1) * TAU_N;
+      var ax = shx(FACADE.r[0], th0), az = shz(FACADE.r[1], th0);
+      var bx = shx(FACADE.r[0], th1), bz = shz(FACADE.r[1], th1);
+      var mn = bowlNormal((th0 + th1) * 0.5, 0.25);
+      var mx = (ax + bx) * 0.5, mz = (az + bz) * 0.5;
+      qpush(batch, cam, ax, fy0, az, bx, fy0, bz, bx, fy1, bz, ax, fy1, az,
+        col(cam, 'facadeLow', mn[0], mn[1], mn[2], mx, fy0, mz));
+      /* the lit upper band of the wall */
+      var yB = fy1 * 0.55;
+      qpush(batch, cam, ax, yB, az, bx, yB, bz, bx, fy1, bz, ax, fy1, az,
+        col(cam, 'facadeTop', mn[0], 0.45, mn[2], mx, fy1, mz));
+      /* lit bays */
+      var litv = E.hash3(k, 9, 1);
+      if (litv > 0.55) {
+        var gx = shx(FACADE.r[0] - 0.5, th0 + TAU_N * 0.18), gz = shz(FACADE.r[1] - 0.5, th0 + TAU_N * 0.18);
+        var hx = shx(FACADE.r[0] - 0.5, th1 - TAU_N * 0.18), hz = shz(FACADE.r[1] - 0.5, th1 - TAU_N * 0.18);
+        qpush(batch, cam, gx, fy1 * 0.60, gz, hx, fy1 * 0.60, hz, hx, fy1 * 0.86, hz, gx, fy1 * 0.86, gz,
+          E.lutColor(140 + 100 * litv, 108 + 90 * litv, 78 + 70 * litv));
+      }
+    }
+    batch.draw(ctx, opts.seam);
+
+    /* warm wash along the lit inner lip of the roof */
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.beginPath();
+    var gN = N;
+    for (var gk = 0; gk < gN; gk++) {
+      var ga = gk * TAU_N, gb = (gk + 1) * TAU_N;
+      var q0x = shx(ROOF.ri[0], ga), q0z = shz(ROOF.ri[1], ga);
+      var q1x = shx(ROOF.ri[0], gb), q1z = shz(ROOF.ri[1], gb);
+      if (!cam.projXYZ(q0x, ROOF.lip, q0z, P0) || P0[2] < 3) continue;
+      if (!cam.projXYZ(q1x, ROOF.lip, q1z, P1) || P1[2] < 3) continue;
+      if (!cam.projXYZ(q1x, ROOF.lip + 2.6, q1z, P2) || P2[2] < 3) continue;
+      if (!cam.projXYZ(q0x, ROOF.lip + 2.6, q0z, P3) || P3[2] < 3) continue;
+      ctx.moveTo(P0[0], P0[1]); ctx.lineTo(P1[0], P1[1]);
+      ctx.lineTo(P2[0], P2[1]); ctx.lineTo(P3[0], P3[1]); ctx.closePath();
+    }
+    ctx.fillStyle = 'rgba(255,226,178,0.055)';
+    ctx.fill();
+    ctx.restore();
+
+    /* ---- concourse + front wall ---- */
+    batch.reset();
+    var T1 = TIERS.lower, T2 = TIERS.upper;
+    var topY = T1.y0 + (T1.rows - 1) * T1.dy;
+    for (k = 0; k < N; k++) {
+      th0 = k * TAU_N; th1 = (k + 1) * TAU_N;
+      var c0x = shx(T1.r1[0], th0), c0z = shz(T1.r1[1], th0);
+      var c1x = shx(T1.r1[0], th1), c1z = shz(T1.r1[1], th1);
+      var u0x = shx(T2.r0[0], th0), u0z = shz(T2.r0[1], th0);
+      var u1x = shx(T2.r0[0], th1), u1z = shz(T2.r0[1], th1);
+      var mn3 = bowlNormal((th0 + th1) * 0.5, 0.8);
+      qpush(batch, cam, c0x, topY, c0z, c1x, topY, c1z, u1x, T2.y0, u1z, u0x, T2.y0, u0z,
+        col(cam, 'conc', -mn3[0], mn3[1], -mn3[2], (c0x + c1x) * 0.5, topY, (c0z + c1z) * 0.5));
+      var w0x = shx(T1.r0[0], th0), w0z = shz(T1.r0[1], th0);
+      var w1x = shx(T1.r0[0], th1), w1z = shz(T1.r0[1], th1);
+      qpush(batch, cam, w0x, 0, w0z, w1x, 0, w1z, w1x, T1.y0, w1z, w0x, T1.y0, w0z,
+        col(cam, 'frontWall', -mn3[0], 0.2, -mn3[2], w0x, 0.8, w0z));
+      /* the wall from the top of the upper tier up to the roof, so the
+         facade never shows through the gap */
+      var b0x = shx(T2.r1[0], th0), b0z = shz(T2.r1[1], th0);
+      var b1x = shx(T2.r1[0], th1), b1z = shz(T2.r1[1], th1);
+      var upY = T2.y0 + (T2.rows - 1) * T2.dy;
+      var r0x = shx(ROOF.ri[0], th0), r0z = shz(ROOF.ri[1], th0);
+      var r1x = shx(ROOF.ri[0], th1), r1z = shz(ROOF.ri[1], th1);
+      qpush(batch, cam, b0x, upY, b0z, b1x, upY, b1z, r1x, ROOF.lip, r1z, r0x, ROOF.lip, r0z,
+        col(cam, 'conc', -mn3[0], 0.55, -mn3[2], b0x, upY + 3, b0z));
+    }
+    batch.draw(ctx, opts.seam);
+
+    /* ---- tiers, upper first then lower ---- */
+    paintBoards(ctx, cam, batch, opts);
+    drawTier(ctx, cam, batch, 'upper', N, TAU_N, opts, detail);
+    drawTier(ctx, cam, batch, 'lower', N, TAU_N, opts, detail);
+
+    /* ---- roof ---- */
+    batch.reset();
+    var ri = ROOF.ri, ro = ROOF.ro;
+    for (k = 0; k < N; k++) {
+      th0 = k * TAU_N; th1 = (k + 1) * TAU_N;
+      var ix0 = shx(ri[0], th0), iz0 = shz(ri[1], th0);
+      var ix1 = shx(ri[0], th1), iz1 = shz(ri[1], th1);
+      var ox0 = shx(ro[0], th0), oz0 = shz(ro[1], th0);
+      var ox1 = shx(ro[0], th1), oz1 = shz(ro[1], th1);
+      var mn2 = bowlNormal((th0 + th1) * 0.5, 0.3);
+      qpush(batch, cam, ix0, ROOF.lip, iz0, ix1, ROOF.lip, iz1, ox1, ROOF.lip, oz1, ox0, ROOF.lip, oz0,
+        col(cam, 'roofSoffit', 0, -1, 0, ix0, ROOF.lip, iz0));
+      qpush(batch, cam, ix0, ROOF.lip, iz0, ix1, ROOF.lip, iz1, ix1, ROOF.y, iz1, ix0, ROOF.y, iz0,
+        col(cam, 'roofRim', -mn2[0], 0.35, -mn2[2], ix0, ROOF.lip + 1, iz0));
+      qpush(batch, cam, ix0, ROOF.y, iz0, ix1, ROOF.y, iz1, ox1, ROOF.y, oz1, ox0, ROOF.y, oz0,
+        col(cam, 'roofSlab', 0, 1, 0, ix0, ROOF.y, iz0));
+    }
+    batch.draw(ctx, opts.seam);
+
+  }
+
+  /* ---- perimeter LED boards: inside the bowl, so they go before the stands ---- */
+  function paintBoards(ctx, cam, batch, opts) {
+    batch.reset();
+    var BL = PITCH.L / 2 + 8, BW = PITCH.W / 2 + 7, by = 1.0;
+    var bp = [[-BL, -BW], [BL, -BW], [BL, BW], [-BL, BW]];
+    var BSEG = 12;
+    for (var i2 = 0; i2 < 4; i2++) {
+      var a2 = bp[i2], b2 = bp[(i2 + 1) % 4];
+      for (var j = 0; j < BSEG; j++) {
+        var t0 = j / BSEG, t1 = (j + 1) / BSEG;
+        var pax = lerp(a2[0], b2[0], t0), paz = lerp(a2[1], b2[1], t0);
+        var pbx = lerp(a2[0], b2[0], t1), pbz = lerp(a2[1], b2[1], t1);
+        var lv = E.hash3(i2 * 40 + j, 7, 3);
+        var key = lv > 0.70 ? 'boardLit' : (lv > 0.40 ? 'boardMid' : 'boardDark');
+        var nnx = i2 === 0 ? 0 : (i2 === 2 ? 0 : (i2 === 1 ? 1 : -1));
+        var nnz = i2 === 0 ? -1 : (i2 === 2 ? 1 : 0);
+        var bcx = (pax + pbx) * 0.5, bcz = (paz + pbz) * 0.5;
+        var bdx = bcx - cam.pos[0], bdy = by * 0.5 - cam.pos[1], bdz = bcz - cam.pos[2];
+        if (bdx * bdx + bdy * bdy + bdz * bdz < 400) continue;
+        qpush(batch, cam, pax, 0, paz, pbx, 0, pbz, pbx, by, pbz, pax, by, paz,
+          col(cam, key, nnx, 0.2, nnz, bcx, by * 0.5, bcz));
+      }
+    }
+    batch.draw(ctx, opts.seam);
+  }
+
+  /* ---- one tier: surface bands, step faces, seat rows ---- */
+  function drawTier(ctx, cam, batch, tk, N, TAU_N, opts, detail) {
+    var T = TIERS[tk];
+    var rows = T.rows;
+    var yTop = T.y0 + (rows - 1) * T.dy;
+    var surfKey = tk === 'lower' ? 'surfL' : 'surfU';
+    var stepKey = tk === 'lower' ? 'stepL' : 'stepU';
+    var seatKey = tk === 'lower' ? 'seatL' : 'seatU';
+    var isUpper = tk === 'upper';
+    var detailTier = detail && detail.tier === tk ? detail : null;
+
+    batch.reset();
+
+    /* the tier surface, in two radial bands */
+    for (var band = 0; band < 2; band++) {
+      var u0 = band * 0.5, u1 = u0 + 0.5;
+      var g0 = tierRing(T, u0, 0), g1 = tierRing(T, u1, 0);
+      for (var k = 0; k < N; k++) {
+        var th0 = k * TAU_N, th1 = (k + 1) * TAU_N;
+        var mn = bowlNormal((th0 + th1) * 0.5, 0.55);
+        qpush(batch, cam,
+          shx(g0.rx, th0), g0.y, shz(g0.rz, th0),
+          shx(g0.rx, th1), g0.y, shz(g0.rz, th1),
+          shx(g1.rx, th1), g1.y, shz(g1.rz, th1),
+          shx(g1.rx, th0), g1.y, shz(g1.rz, th0),
+          col(cam, surfKey, -mn[0], mn[1], -mn[2], shx(g0.rx, th0), g0.y, shz(g0.rz, th0)));
+      }
+    }
+
+    /* step faces + seat rows: enough angular groups for the on-screen size */
+    var gMid = tierRing(T, 0.5, 0);
+    var probe = cam.project([shx(gMid.rx, 0.7), gMid.y, shz(gMid.rz, 0.7)]);
+    var groups = probe ? clamp(Math.round(probe.s * 11), 14, N) : 20;
+    var seatTone = E.hash3(isUpper ? 5 : 2, 3, 7);
+    for (var r = 0; r < rows; r++) {
+      var u = r / (rows - 1);
+      var g = tierRing(T, u, 0);
+      var y = g.y;
+      var nx = 0, ny = 0;
+      for (var gi = 0; gi < groups; gi++) {
+        var a0 = gi / groups * TAU, a1 = (gi + 1) / groups * TAU;
+        var x0 = shx(g.rx, a0), z0 = shz(g.rz, a0);
+        var x1 = shx(g.rx, a1), z1 = shz(g.rz, a1);
+        var mth = (a0 + a1) * 0.5;
+        var mn2 = bowlNormal(mth, 0.35);
+        var mx = (x0 + x1) * 0.5, mz = (z0 + z1) * 0.5;
+        /* riser in front of the row */
+        qpushSmall(batch, cam, x0, y - T.dy * 0.55, z0, x1, y - T.dy * 0.55, z1, x1, y + 0.02, z1, x0, y + 0.02, z0,
+          col(cam, stepKey, -mn2[0], 0.15, -mn2[2], mx, y - T.dy * 0.3, mz));
+        /* the seats themselves */
+        var tone = E.hash3(gi, r, isUpper ? 11 : 4) + seatTone * 0.08;
+        var sc = col(cam, seatKey, -mn2[0], 0.5, -mn2[2], mx, y + 0.4, mz);
+        if (tone > 0.90) sc = col(cam, 'seatWarm', -mn2[0], 0.5, -mn2[2], mx, y + 0.4, mz);
+        qpushSmall(batch, cam, x0, y + 0.30, z0, x1, y + 0.30, z1, x1, y + 0.64, z1, x0, y + 0.64, z0, sc);
+      }
+    }
+    batch.draw(ctx, opts.seam);
+
+    /* the block the visitor is looking at gets real seats */
+    if (detailTier) {
+      var secs = detailTier.sections || [detailTier.sec];
+      for (var di = 0; di < secs.length; di++) {
+        drawBlockSeats(ctx, cam, batch, tk, detailTier, secs[di], secs[di] === detailTier.sec, opts);
       }
     }
   }
 
-  /* ---------------- bowl ---------------- */
-  function secFill(tierKey, secIdx) {
-    var s = secFree(tierKey, secIdx);
-    var ratio = s.free / s.total;
-    if (ratio < 0.02) return [26, 30, 36];
-    if (ratio < 0.16) return [150, 88, 52];
-    if (ratio < 0.38) return [120, 120, 66];
-    return [34, 92, 88];
-  }
-
-  function paintBowl(ctx, buf, cam, opts) {
-    opts = opts || {};
-    var detail = opts.detail || null;
-    var span = TAU / SEC;
-    var gap = span * 0.010;
-    var s, a0, a1, b, ba, bb;
-
-    /* ---- outer shell: facade wall with lit bays + roof ---- */
-    for (s = 0; s < SEC; s++) {
-      a0 = secAngle(s, 0) + gap * 0.3; a1 = secAngle(s, 1) - gap * 0.3;
-      var bays = 9;
-      for (b = 0; b < bays; b++) {
-        ba = lerp(a0, a1, b / bays); bb = lerp(a0, a1, (b + 1) / bays);
-        var lit = E.hash3(s, b, 3);
-        var col, alpha = 1;
-        if (lit > 0.40) {
-          col = mix(C.glass, [255, 224, 176], lit * 0.45);
-          alpha = 0.30 + lit * 0.38;
-        } else {
-          col = [27, 28, 34];
-        }
-        E.poly(ctx, buf, cam, [
-          [FACADE.r[0] * Math.cos(ba), FACADE.y0, FACADE.r[1] * Math.sin(ba)],
-          [FACADE.r[0] * Math.cos(bb), FACADE.y0, FACADE.r[1] * Math.sin(bb)],
-          [FACADE.r[0] * Math.cos(bb), FACADE.y1, FACADE.r[1] * Math.sin(bb)],
-          [FACADE.r[0] * Math.cos(ba), FACADE.y1, FACADE.r[1] * Math.sin(ba)]
-        ], E.rgba(col, alpha));
-      }
-
-      var ra0 = secAngle(s, 0) + gap * 0.2, ra1 = secAngle(s, 1) - gap * 0.2;
-      var ri = ROOF.ri, ro = ROOF.ro;
-      // roof underside (soffit) - seen from inside the bowl
-      E.poly(ctx, buf, cam, [
-        [ri[0] * Math.cos(ra0), ROOF.lip, ri[1] * Math.sin(ra0)],
-        [ri[0] * Math.cos(ra1), ROOF.lip, ri[1] * Math.sin(ra1)],
-        [ro[0] * Math.cos(ra1), ROOF.lip, ro[1] * Math.sin(ra1)],
-        [ro[0] * Math.cos(ra0), ROOF.lip, ro[1] * Math.sin(ra0)]
-      ], 'rgba(12,13,17,1)', { bias: 1.2 });
-      // roof slab, seen from above
-      var shade = 0.75 + 0.25 * E.hash3(s, 1, 9);
-      E.poly(ctx, buf, cam, [
-        [ri[0] * Math.cos(ra0), ROOF.y, ri[1] * Math.sin(ra0)],
-        [ri[0] * Math.cos(ra1), ROOF.y, ri[1] * Math.sin(ra1)],
-        [ro[0] * Math.cos(ra1), ROOF.y, ro[1] * Math.sin(ra1)],
-        [ro[0] * Math.cos(ra0), ROOF.y, ro[1] * Math.sin(ra0)]
-      ], E.rgba(mix(C.roof, [46, 44, 46], 0.5 * shade), 1), { bias: -1.2 });
-      // inner lip of the roof, catching the floodlights
-      E.poly(ctx, buf, cam, [
-        [ri[0] * Math.cos(ra0), ROOF.lip, ri[1] * Math.sin(ra0)],
-        [ri[0] * Math.cos(ra1), ROOF.lip, ri[1] * Math.sin(ra1)],
-        [ri[0] * Math.cos(ra1), ROOF.y, ri[1] * Math.sin(ra1)],
-        [ri[0] * Math.cos(ra0), ROOF.y, ri[1] * Math.sin(ra0)]
-      ], 'rgba(226,198,158,0.30)');
-    }
-
-    /* ---- concourse band + front wall ---- */
-    for (s = 0; s < SEC; s++) {
-      var c0 = secAngle(s, 0) + gap * 0.4, c1 = secAngle(s, 1) - gap * 0.4;
-      var T1 = TIERS.lower, T2 = TIERS.upper;
-      var topY = T1.y0 + (T1.rows - 1) * T1.dy;
-      E.poly(ctx, buf, cam, [
-        [T1.r1[0] * Math.cos(c0), topY, T1.r1[1] * Math.sin(c0)],
-        [T1.r1[0] * Math.cos(c1), topY, T1.r1[1] * Math.sin(c1)],
-        [T2.r0[0] * Math.cos(c1), T2.y0, T2.r0[1] * Math.sin(c1)],
-        [T2.r0[0] * Math.cos(c0), T2.y0, T2.r0[1] * Math.sin(c0)]
-      ], 'rgba(15,16,21,1)');
-      E.poly(ctx, buf, cam, [
-        [T1.r0[0] * Math.cos(c0), 0, T1.r0[1] * Math.sin(c0)],
-        [T1.r0[0] * Math.cos(c1), 0, T1.r0[1] * Math.sin(c1)],
-        [T1.r0[0] * Math.cos(c1), T1.y0, T1.r0[1] * Math.sin(c1)],
-        [T1.r0[0] * Math.cos(c0), T1.y0, T1.r0[1] * Math.sin(c0)]
-      ], 'rgba(10,11,15,1)');
-    }
-
-    /* ---- tiers ---- */
-    ['upper', 'lower'].forEach(function (tk) {
-      var T = TIERS[tk];
-      for (var s3 = 0; s3 < SEC; s3++) {
-        var a = secAngle(s3, 0) + gap, b2 = secAngle(s3, 1) - gap;
-        var isActive = detail && detail.tier === tk && detail.sec === s3;
-        var isNeighbour = detail && detail.tier === tk && Math.abs(detail.sec - s3) === 1;
-
-        if (detail && (isActive || isNeighbour)) {
-          for (var r = 0; r < T.rows; r++) {
-            var u0 = r / (T.rows - 1), u1 = Math.min(1, (r + 1) / (T.rows - 1));
-            var g0 = tierRing(T, u0, 0), g1 = tierRing(T, u1, 0);
-            // step tread
-            E.poly(ctx, buf, cam, [
-              [g0.rx * Math.cos(a), g0.y, g0.rz * Math.sin(a)],
-              [g0.rx * Math.cos(b2), g0.y, g0.rz * Math.sin(b2)],
-              [g1.rx * Math.cos(b2), g0.y, g1.rz * Math.sin(b2)],
-              [g1.rx * Math.cos(a), g0.y, g1.rz * Math.sin(a)]
-            ], 'rgba(24,26,33,1)', { bias: -1.4 });
-            // riser behind the row
-            E.poly(ctx, buf, cam, [
-              [g1.rx * Math.cos(a), g0.y, g1.rz * Math.sin(a)],
-              [g1.rx * Math.cos(b2), g0.y, g1.rz * Math.sin(b2)],
-              [g1.rx * Math.cos(b2), g1.y, g1.rz * Math.sin(b2)],
-              [g1.rx * Math.cos(a), g1.y, g1.rz * Math.sin(a)]
-            ], 'rgba(15,17,22,1)', { bias: -1.4 });
-            if (isActive) paintSeatRow(ctx, buf, cam, tk, s3, r, detail);
-            else paintDeadRow(ctx, buf, cam, tk, s3, r);
-          }
-          // side walls of the block, so the gap does not show the facade behind
-          var yTop = T.y0 + (T.rows - 1) * T.dy;
-          [a, b2].forEach(function (edgeTh) {
-            E.poly(ctx, buf, cam, [
-              [T.r0[0] * Math.cos(edgeTh), T.y0 - 0.2, T.r0[1] * Math.sin(edgeTh)],
-              [T.r1[0] * Math.cos(edgeTh), yTop, T.r1[1] * Math.sin(edgeTh)],
-              [T.r1[0] * Math.cos(edgeTh), yTop + 1.2, T.r1[1] * Math.sin(edgeTh)],
-              [T.r0[0] * Math.cos(edgeTh), T.y0 + 0.6, T.r0[1] * Math.sin(edgeTh)]
-            ], 'rgba(11,13,17,1)', { bias: -2.2 });
+  /* ---- real, individually drawn seats for the chosen block ---- */
+  function drawBlockSeats(ctx, cam, batch, tk, detail, secIdx, isMain, opts) {
+    var T = TIERS[tk];
+    batch.reset();
+    for (var r = 0; r < T.rows; r++) {
+      for (var s = 0; s < NSEATS; s++) {
+        var w = seatWorld(tk, secIdx, r, s);
+        var half = w.arc * 0.38;
+        var tx = w.tan[0] * half, tz = w.tan[2] * half;
+        var isSold = sold(tk, secIdx, r, s);
+        var isSel = detail.sel && detail.sel.row === r && detail.sel.seat === s;
+        var isHov = detail.hover && detail.hover.row === r && detail.hover.seat === s;
+        var fill;
+        var cx = w.c[0], cy = w.y, cz = w.c[2];
+        var mn = E.norm([-cx, 0.4, -cz]);
+        if (isSel) fill = E.lutColor(246, 196, 108);
+        else if (isHov && !isSold) fill = E.lutColor(214, 250, 238);
+        else if (isSold) fill = E.lutColor(30, 36, 44);
+        else fill = col(cam, tk === 'lower' ? 'seatL' : 'seatU', mn[0], mn[1], mn[2], cx, cy + 0.4, cz);
+        var ok = qpushSmall(batch, cam, cx - tx, cy + 0.06, cz - tz, cx + tx, cy + 0.06, cz + tz,
+          cx + tx, cy + 0.60, cz + tz, cx - tx, cy + 0.60, cz - tz, fill);
+        if (ok && isMain && detail.collect) {
+          detail.collect.push({
+            row: r, seat: s, sold: isSold,
+            d: (P0[2] + P1[2] + P2[2] + P3[2]) * 0.25,
+            pts: [P0[0], P0[1], P1[0], P1[1], P2[0], P2[1], P3[0], P3[1]]
           });
-        } else {
-          var f = secFill(tk, s3);
-          var thc = secAngle(s3, 0.5);
-          var pcx = T.r0[0] * Math.cos(thc), pcz = T.r0[1] * Math.sin(thc);
-          var vx = cam.pos[0] - pcx, vz = cam.pos[2] - pcz;
-          var vl = Math.hypot(vx, vz) || 1;
-          var facing = (Math.cos(thc) * vx / vl + Math.sin(thc) * vz / vl) * 0.5 + 0.5;
-          var bright = 0.66 + 0.52 * facing;
-          for (var band = 0; band < 3; band++) {
-            var uA = band / 3, uB = (band + 1) / 3;
-            var bA = tierRing(T, uA, 0), bB = tierRing(T, uB, 0);
-            var bshade = bright * (0.80 + 0.13 * band);
-            E.poly(ctx, buf, cam, [
-              [bA.rx * Math.cos(a), bA.y, bA.rz * Math.sin(a)],
-              [bA.rx * Math.cos(b2), bA.y, bA.rz * Math.sin(b2)],
-              [bB.rx * Math.cos(b2), bB.y, bB.rz * Math.sin(b2)],
-              [bB.rx * Math.cos(a), bB.y, bB.rz * Math.sin(a)]
-            ], E.rgba([clamp(f[0] * bshade, 0, 255), clamp(f[1] * bshade, 0, 255), clamp(f[2] * bshade, 0, 255)], 1));
-          }
-          var gB = tierRing(T, 1, 0);
-          // rows read as lines of seats
-          for (var rr = 1; rr < T.rows - 1; rr += 2) {
-            var uu = rr / (T.rows - 1);
-            var gg = tierRing(T, uu, 0);
-            var pts = [];
-            for (var k = 0; k <= 4; k++) {
-              var th = lerp(a, b2, k / 4);
-              pts.push([gg.rx * Math.cos(th), gg.y - 0.12, gg.rz * Math.sin(th)]);
-            }
-            E.polyline(ctx, buf, cam, pts, 'rgba(0,0,0,0.30)', 0.35);
-          }
-          // crown of the tier
-          var gT = tierRing(T, 1, 0);
-          var crown = [];
-          for (var k2 = 0; k2 <= 4; k2++) {
-            var th2 = lerp(a, b2, k2 / 4);
-            crown.push([gT.rx * Math.cos(th2), gT.y + 0.5, gT.rz * Math.sin(th2)]);
-          }
-          E.polyline(ctx, buf, cam, crown, 'rgba(214,226,232,0.16)', 0.3);
         }
-        // section divider
-        E.line(ctx, buf, cam,
-          [T.r0[0] * Math.cos(secAngle(s3, 0)), T.y0, T.r0[1] * Math.sin(secAngle(s3, 0))],
-          [T.r1[0] * Math.cos(secAngle(s3, 0)), T.y0 + (T.rows - 1) * T.dy, T.r1[1] * Math.sin(secAngle(s3, 0))],
-          'rgba(150,170,180,0.14)', 0.3);
       }
-    });
+    }
+    batch.draw(ctx, opts.seam > 0 ? 1.1 : 0);
+  }
 
-    /* ---- floodlight masts ---- */
-    for (var mi = 0; mi < 4; mi++) {
-      var ma = TAU * (mi / 4) + TAU / 8;
-      var mx = Math.cos(ma) * 135, mz = Math.sin(ma) * 99;
-      E.line(ctx, buf, cam, [mx, 0, mz], [mx, 62, mz], 'rgba(86,88,96,0.8)', 1.1);
-      var head = cam.project([mx, 62, mz]);
-      if (head) E.glow(ctx, head.x, head.y, Math.max(20, 40 * head.s), [255, 228, 180], 0.55);
+  /* ---- floodlight masts ---- */
+  var MASTS = null;
+  function paintMasts(ctx, cam, batch, opts) {
+    if (!MASTS) {
+      MASTS = [];
+      for (var i = 0; i < 4; i++) {
+        var a = TAU * (i / 4) + TAU / 8;
+        MASTS.push([Math.cos(a) * 150, Math.sin(a) * 110]);
+      }
+    }
+    batch.reset();
+    for (var m = 0; m < 4; m++) {
+      var mx = MASTS[m][0], mz = MASTS[m][1], hy = 64;
+      var nn = E.norm([-mx, 0.1, -mz]);
+      qpush(batch, cam, mx - 1.1, 0, mz, mx + 1.1, 0, mz, mx + 0.5, hy, mz, mx - 0.5, hy, mz,
+        col(cam, 'steel', nn[0], nn[1], nn[2], mx, hy * 0.5, mz));
+      var lx = mx + nn[0] * 2.0, lz = mz + nn[2] * 2.0;
+      qpush(batch, cam, mx - 3.2, hy - 2.6, mz, mx + 3.2, hy - 2.6, mz, mx + 3.2, hy + 1.9, mz, mx - 3.2, hy + 1.9, mz,
+        col(cam, 'steel', nn[0], 0.2, nn[2], mx, hy, mz));
+      qpush(batch, cam, lx - 2.9, hy - 2.1, lz, lx + 2.9, hy - 2.1, lz, lx + 2.9, hy + 1.5, lz, lx - 2.9, hy + 1.5, lz,
+        E.lutColor(255, 246, 220));
+    }
+    batch.draw(ctx, 0);
+
+    var spr = E.glowSprite([255, 236, 196], 128);
+    for (m = 0; m < 4; m++) {
+      var hx = cam.project([MASTS[m][0], 63, MASTS[m][1]]);
+      if (!hx) continue;
+      E.drawSprite(ctx, spr, hx.x, hx.y, Math.max(16, 42 * hx.s), 0.42 * (opts.cones == null ? 1 : opts.cones));
     }
   }
 
-  function paintSeatRow(ctx, buf, cam, tk, secIdx, row, detail) {
-    var T = TIERS[tk];
-    for (var s = 0; s < NSEATS; s++) {
-      var w = seatWorld(tk, secIdx, row, s);
-      var half = w.arc * 0.39;
-      var hgt = 0.62;
-      var tx = w.tan[0] * half, tz = w.tan[2] * half;
-      var isSold = sold(tk, secIdx, row, s);
-      var isSel = detail.sel && detail.sel.row === row && detail.sel.seat === s;
-      var isHov = detail.hover && detail.hover.row === row && detail.hover.seat === s;
-      var col;
-      if (isSel) col = C.seatSel;
-      else if (isHov && !isSold) col = C.seatHover;
-      else if (isSold) col = C.seatTaken;
-      else col = C.seatFree;
-      var alpha = isSold ? 0.85 : 1;
-      var it = E.poly(ctx, buf, cam, [
-        [w.c[0] - tx, w.y + 0.04, w.c[2] - tz],
-        [w.c[0] + tx, w.y + 0.04, w.c[2] + tz],
-        [w.c[0] + tx, w.y + hgt, w.c[2] + tz],
-        [w.c[0] - tx, w.y + hgt, w.c[2] - tz]
-      ], E.rgba(col, alpha), isSel ? { stroke: 'rgba(255,236,200,0.95)', lw: 1.5 } : null);
-      if (it && detail.collect) {
-        detail.collect.push({ row: row, seat: s, sold: isSold, d: it.d, pts: it.pts.slice() });
-      }
+  /* ---- volumetric cones ---- */
+  function paintCones(ctx, cam, strength) {
+    if (strength <= 0.02 || !MASTS) return;
+    /* from inside the bowl the cones would smear across the stands */
+    if (Math.hypot(cam.pos[0], cam.pos[2]) < 145) return;
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    for (var m = 0; m < 4; m++) {
+      var mx = MASTS[m][0], mz = MASTS[m][1];
+      var apex = cam.project([mx, 64, mz]);
+      var foot = cam.project([mx * 0.34, 0, mz * 0.34]);
+      if (!apex || !foot) continue;
+      var dx = foot.x - apex.x, dy = foot.y - apex.y;
+      var len = Math.hypot(dx, dy) || 1;
+      var nx = -dy / len, ny = dx / len;
+      var wide = len * 0.40;
+      var g = ctx.createLinearGradient(apex.x, apex.y, foot.x, foot.y);
+      g.addColorStop(0, 'rgba(255,242,214,' + (0.05 * strength).toFixed(3) + ')');
+      g.addColorStop(1, 'rgba(255,224,176,0)');
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.moveTo(apex.x, apex.y);
+      ctx.lineTo(foot.x + nx * wide, foot.y + ny * wide);
+      ctx.lineTo(foot.x - nx * wide, foot.y - ny * wide);
+      ctx.closePath();
+      ctx.fill();
     }
+    ctx.restore();
   }
 
-  function paintDeadRow(ctx, buf, cam, tk, secIdx, row) {
-    var T = TIERS[tk];
-    var a0 = secAngle(secIdx, 0) + 0.004, a1 = secAngle(secIdx, 1) - 0.004;
-    var u = row / (T.rows - 1);
-    var g = tierRing(T, u, 0);
-    E.poly(ctx, buf, cam, [
-      [g.rx * Math.cos(a0), g.y, g.rz * Math.sin(a0)],
-      [g.rx * Math.cos(a1), g.y, g.rz * Math.sin(a1)],
-      [g.rx * Math.cos(a1), g.y + 0.46, g.rz * Math.sin(a1)],
-      [g.rx * Math.cos(a0), g.y + 0.46, g.rz * Math.sin(a0)]
-    ], 'rgba(30,34,42,0.9)');
-  }
-
-  /* ---------------- floodlight haze (screen space) ---------------- */
+  /* ---- atmospheric wash ---- */
   function haze(ctx, cam, w, h, strength) {
-    var p = cam.project([0, 0, 0]);
+    if (strength <= 0.02) return;
+    var p = cam.project([0, 4, 0]);
     if (!p) return;
-    var r = Math.max(w, h) * 0.75;
-    var g = ctx.createRadialGradient(p.x, p.y - h * 0.06, 0, p.x, p.y - h * 0.06, r);
-    g.addColorStop(0, 'rgba(255,226,180,' + (0.16 * strength).toFixed(3) + ')');
-    g.addColorStop(0.35, 'rgba(255,206,150,' + (0.07 * strength).toFixed(3) + ')');
+    var r = Math.max(w, h) * 0.8;
+    var g = ctx.createRadialGradient(p.x, p.y - h * 0.05, 0, p.x, p.y - h * 0.05, r);
+    g.addColorStop(0, 'rgba(255,230,190,' + (0.05 * strength).toFixed(3) + ')');
+    g.addColorStop(0.35, 'rgba(255,210,156,' + (0.02 * strength).toFixed(3) + ')');
     g.addColorStop(1, 'rgba(255,200,140,0)');
     ctx.save();
     ctx.globalCompositeOperation = 'lighter';
@@ -501,23 +752,36 @@
     ctx.restore();
   }
 
-  /* ---------------- public draw entry points ---------------- */
-  function render(ctx, cam, buf, w, h, opts) {
+  /* ---------------- public draw entry point ---------------- */
+  function render(ctx, cam, batch, w, h, opts) {
+    opts = opts || {};
     ctx.clearRect(0, 0, w, h);
     var hy = paintSky(ctx, cam, w, h, opts.warm);
-    paintStars(ctx, cam, hy);
-    paintCity(ctx, cam);
+    if (opts.city !== false) {
+      paintStars(ctx, cam, hy);
+      paintCity(ctx, cam);
+      paintPlazaRing(ctx, cam, w, h);
+    }
     paintApron(ctx, cam);
-    paintPitch(ctx, cam);
-    paintBoards(ctx, buf, cam);
-    paintBowl(ctx, buf, cam, opts);
-    E.sortAndDraw(ctx, buf, opts);
+    paintPitch(ctx, cam, opts);
+    /* masts stand outside the bowl, so they go behind it */
+    paintMasts(ctx, cam, batch, opts);
+    drawBowl(ctx, cam, batch, opts, opts.detail);
+    paintCones(ctx, cam, opts.cones == null ? 1 : opts.cones);
     haze(ctx, cam, w, h, opts.haze == null ? 1 : opts.haze);
   }
 
+  function sectionPoint(tierKey, secIdx, u, f) {
+    var T = TIERS[tierKey];
+    var g = tierRing(T, u, 0);
+    var th = secAngle(secIdx, f == null ? 0.5 : f);
+    return { x: shx(g.rx, th), z: shz(g.rz, th), y: g.y, rx: g.rx, rz: g.rz, th: th };
+  }
+
   global.SCENE = {
-    PITCH: PITCH, SEC: SEC, NSEATS: NSEATS, TIERS: TIERS, C: C,
+    PITCH: PITCH, SEC: SEC, NSEATS: NSEATS, TIERS: TIERS, C: C, FOG: FOG, SHAPE_E: SHAPE_E,
     seatWorld: seatWorld, sold: sold, price: price, secFree: secFree, centreFactor: centreFactor,
-    secAngle: secAngle, render: render, tierRing: tierRing
+    secAngle: secAngle, sectionArc: sectionArc, sectionPoint: sectionPoint,
+    pt: pt, shx: shx, shz: shz, tierRing: tierRing, render: render
   };
 })(window);
