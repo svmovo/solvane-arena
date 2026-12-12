@@ -70,7 +70,7 @@
     var w = Math.max(1, Math.round(r.width)), h = Math.max(1, Math.round(r.height));
     var budget = Math.sqrt(MAX_PIXELS / (w * h));
     if (dpr > budget) dpr = Math.max(1, budget);
-    var rd = dpr * resScale;
+    var rd = dpr * resScale * (this.motionScale || 1);
     if (this.w === w && this.h === h && this.dpr === dpr && this.rd === rd) return false;
     this.w = w; this.h = h; this.dpr = dpr; this.rd = rd;
     this.cv.width = Math.round(w * dpr);
@@ -159,8 +159,10 @@
 
   /* ---------- render helpers ---------- */
   function renderSurface(sf, cam, opts) {
+    var _t0 = performance.now();
     sf.cam = cam;
     var hctx = sf.hctx;
+    var vw = sf.hi.width, vh = sf.hi.height;
     hctx.setTransform(sf.rd, 0, 0, sf.rd, 0, 0);
     var c2 = cam.copy();
     c2.update(sf.w, sf.h);
@@ -174,11 +176,11 @@
       var sc = sf.bloom.getContext('2d');
       sc.setTransform(1, 0, 0, 1, 0, 0);
       sc.clearRect(0, 0, sf.bloom.width, sf.bloom.height);
-      sc.drawImage(sf.hi, 0, 0, sf.bloom.width, sf.bloom.height);
+      sc.drawImage(sf.hi, 0, 0, vw, vh, 0, 0, sf.bloom.width, sf.bloom.height);
       var wc = sf.bloomWide.getContext('2d');
       wc.setTransform(1, 0, 0, 1, 0, 0);
       wc.clearRect(0, 0, sf.bloomWide.width, sf.bloomWide.height);
-      wc.drawImage(sf.hi, 0, 0, sf.bloomWide.width, sf.bloomWide.height);
+      wc.drawImage(sf.hi, 0, 0, vw, vh, 0, 0, sf.bloomWide.width, sf.bloomWide.height);
       E.bloomPass(hctx, sf.bloom, amount, sf.bloomWide);
     }
 
@@ -189,7 +191,7 @@
     ctx.globalAlpha = 1;
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(sf.hi, 0, 0, sf.cv.width, sf.cv.height);
+    ctx.drawImage(sf.hi, 0, 0, vw, vh, 0, 0, sf.cv.width, sf.cv.height);
 
     /* vignette in css pixels */
     ctx.setTransform(sf.dpr, 0, 0, sf.dpr, 0, 0);
@@ -200,6 +202,7 @@
     g.addColorStop(1, 'rgba(0,0,0,' + (opts.vignette == null ? 0.5 : opts.vignette).toFixed(3) + ')');
     ctx.fillStyle = g;
     ctx.fillRect(0, 0, sf.w, sf.h);
+    sf.lastMs = Math.min(400, performance.now() - _t0);
   }
 
   /* ---------- hero ---------- */
@@ -213,17 +216,37 @@
     if (!hero) return;
     var t = (now - t0) / 1000;
     var cam = aerialCam(hero.w, hero.h, reduced ? 0 : t, pointer);
-    renderSurface(hero, cam, { warm: true, haze: 1, cones: 1, vignette: 0.66, bloomAmount: 0.075 });
+    renderSurface(hero, cam, { warm: true, haze: 1, cones: 1, vignette: 0.60, bloomAmount: 0.12 });
   }
 
   var mapView = { theta: 0, dh: 0, y: 0, ox: 0, oy: 0, fov: 40, init: false };
+  /* a section change is a timed, eased camera move: it always finishes,
+     always takes the same time for the same distance, and never allocates */
+  var move = {
+    on: false, t: 0, dur: 1,
+    th0: 0, th1: 0, dh0: 0, dh1: 0, y0: 0, y1: 0, f0: 0, f1: 0, ox0: 0, ox1: 0, oy0: 0, oy1: 0
+  };
+  function shortDelta(a, b) { return ((b - a + Math.PI) % TAU + TAU) % TAU - Math.PI; }
+  function startMove(goal) {
+    var d = Math.abs(shortDelta(mapView.theta, goal.theta));
+    move.on = true;
+    move.t = 0;
+    move.dur = 0.80 + 0.55 * Math.min(1, d / (Math.PI * 0.7));
+    move.th0 = mapView.theta;
+    move.th1 = mapView.theta + shortDelta(mapView.theta, goal.theta);
+    move.dh0 = mapView.dh; move.dh1 = goal.dh;
+    move.y0 = mapView.y; move.y1 = goal.y;
+    move.f0 = mapView.fov; move.f1 = goal.fov;
+    move.ox0 = mapView.ox; move.ox1 = goal.ox;
+    move.oy0 = mapView.oy; move.oy1 = goal.oy;
+  }
 
   function drawMap() {
     if (!mapSf || !mapSf.standParams) return;
     var p = mapSf.standParams;
     var cam = mapCamera(mapView, p);
     renderSurface(mapSf, cam, {
-      warm: false, haze: 0.7, cones: 0.35, vignette: 0.64, bloomAmount: 0.07,
+      warm: false, haze: 0.7, cones: 0.35, vignette: 0.60, bloomAmount: 0.085,
       detail: {
         tier: state.tier, sec: state.sec, row: state.row, hover: state.hover,
         sel: state.seat != null ? { row: state.row, seat: state.seat } : null,
@@ -236,11 +259,11 @@
     if (!sf) return;
     state.aspect = sf.w / sf.h;
     var cam = seatCam(row, seat);
-    renderSurface(sf, cam, { warm: false, haze: 0.85, cones: 0.8, vignette: 0.52, bloomAmount: 0.08 });
+    renderSurface(sf, cam, { warm: false, haze: 0.85, cones: 0.8, vignette: 0.50, bloomAmount: 0.095 });
   }
 
   /* ---------- main loop ---------- */
-  var last = 0, heroMs = 16, qCheck = 0;
+  var last = 0, heroMs = 16, qCheck = 0, frameNo = 0, scrolling = 0;
   function frame(now) {
     var dt = Math.min(0.05, (now - last) / 1000 || 0.016);
     last = now;
@@ -250,10 +273,19 @@
 
     if (hero && heroVisible) {
       hero.resize();
-      var a = performance.now();
-      drawHero(now);
-      heroMs = heroMs * 0.9 + (performance.now() - a) * 0.1;
+      /* while the page is scrolling, the hero gives up every other frame so
+         the scroll itself stays smooth; the orbit is slow enough that this
+         is invisible */
+      if (scrolling > 0 && (frameNo & 1)) {
+        scrolling -= dt;
+      } else {
+        if (scrolling > 0) scrolling -= dt;
+        var a = performance.now();
+        drawHero(now);
+        heroMs = heroMs * 0.9 + (performance.now() - a) * 0.1;
+      }
     }
+    frameNo++;
 
     if (mapSf && mapVisible) {
       mapSf.resize();
@@ -264,18 +296,27 @@
         mapView.ox = goal.ox; mapView.oy = goal.oy; mapView.fov = goal.fov;
         mapView.init = true;
         mapSf.dirty = true;
+        mapSf.retarget = false;
       }
-      var lam = 3.2;
-      mapView.theta = E.dampAngle(mapView.theta, goal.theta, lam, dt);
-      mapView.dh = E.damp(mapView.dh, goal.dh, lam, dt);
-      mapView.y = E.damp(mapView.y, goal.y, lam, dt);
-      mapView.fov = E.damp(mapView.fov, goal.fov, lam, dt);
-      mapView.ox = E.damp(mapView.ox, goal.ox, lam, dt);
-      mapView.oy = E.damp(mapView.oy, goal.oy, lam, dt);
-      var dth = Math.abs(((goal.theta - mapView.theta + Math.PI) % TAU + TAU) % TAU - Math.PI);
-      var moving = dth > 0.0005 || Math.abs(goal.dh - mapView.dh) > 0.03 ||
-        Math.abs(goal.y - mapView.y) > 0.03 || Math.abs(goal.fov - mapView.fov) > 0.02;
-      if (moving || mapSf.dirty) {
+      if (mapSf.retarget) {
+        mapSf.retarget = false;
+        startMove(goal);
+        mapSf.motionScale = 0.70; mapSf.rd = -1; mapSf.resize();
+      }
+      if (move.on) {
+        move.t = Math.min(1, move.t + dt / move.dur);
+        var t2 = move.t, e = t2 < 0.5 ? 4 * t2 * t2 * t2 : 1 - Math.pow(-2 * t2 + 2, 3) / 2;
+        var arc = Math.sin(Math.PI * e);
+        mapView.theta = move.th0 + (move.th1 - move.th0) * e;
+        mapView.dh = (move.dh0 + (move.dh1 - move.dh0) * e) * (1 + 0.17 * arc);
+        mapView.y = move.y0 + (move.y1 - move.y0) * e;
+        mapView.fov = move.f0 + (move.f1 - move.f0) * e + 2.6 * arc;
+        mapView.ox = move.ox0 + (move.ox1 - move.ox0) * e;
+        mapView.oy = move.oy0 + (move.oy1 - move.oy0) * e;
+        if (move.t >= 1) { move.on = false; mapSf.motionScale = 1; mapSf.rd = -1; mapSf.resize(); }
+        drawMap();
+        mapSf.dirty = false;
+      } else if (mapSf.dirty) {
         drawMap();
         mapSf.dirty = false;
       }
@@ -313,6 +354,7 @@
     if (mapSf) {
       mapSf.standParams = standParams();
       mapSf.dirty = true;
+      mapSf.retarget = true;
     }
     syncUI();
     updatePreview();
@@ -641,6 +683,9 @@
     });
     heroEl.addEventListener('pointerleave', function () { pointer.x = 0; pointer.y = 0; });
 
+    // a scroll should never compete with a full-rate hero render
+    global.addEventListener('scroll', function () { scrolling = 0.35; }, { passive: true });
+
     // visibility
     if ('IntersectionObserver' in global) {
       new IntersectionObserver(function (es) {
@@ -660,7 +705,7 @@
       clearTimeout(rt);
       rt = setTimeout(function () {
         hero.resize(); mapSf.resize(); viewSf.resize();
-        if (mapSf) { mapSf.dirty = true; }
+        if (mapSf) { mapSf.dirty = true; mapSf.retarget = true; }
         if (bigSf) { bigSf.resize(); drawView(bigSf, state.row, state.seat != null ? state.seat : 13); }
         updatePreview();
       }, 120);
