@@ -61,3 +61,15 @@ PERFORMANCE
   shrinks first, then detail steps down.
   Add ?q=low / ?q=med / ?q=high / ?q=ultra to the URL to pin the preset
   (?q=high is the default on a normal machine).
+
+MOTION (v3)
+  - A section change is a timed, eased camera move: ease-in-out, 0.8s between
+    neighbouring blocks up to 1.35s across the bowl, with a slight pull-back
+    and field-of-view breathe through the middle, then a settle. It always
+    finishes in the same time for the same distance, so it never creeps.
+  - The move is drawn into a 70% render target and snapped back to full
+    resolution the moment it settles, so the transition keeps its frame rate
+    and the still frame stays sharp.
+  - While the page is scrolling the hero renders every other frame, which
+    leaves the frame budget to the scroll.
+  - Anchor links scroll smoothly (honouring prefers-reduced-motion).
