@@ -55,7 +55,7 @@
     { p: [-148, 68, 108], cr: 0.82, cg: 0.900, cb: 1.000, i: 0.72 },
     { p: [148, 68, -108], cr: 1.00, cg: 0.900, cb: 0.790, i: 0.72 }
   ];
-  var AMB = [0.150, 0.165, 0.215];      /* sky ambient multiplier */
+  var AMB = [0.175, 0.190, 0.240];      /* sky ambient multiplier */
   var BOUNCE = [0.055, 0.115, 0.070];   /* turf bounce, applied to down-facing normals */
   var LIGHT_FALLOFF = 215;              /* metres, half-power distance */
 
